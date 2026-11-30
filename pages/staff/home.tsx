@@ -483,6 +483,14 @@ export default function StaffHomePage() {
                 desc="Manage and input invoices"
                 href="/manager/invoices"
               />
+              {process.env.NEXT_PUBLIC_WAK_SUPPLY_NAV === "1" &&
+                (isOwner || (isManager && isStoreDevice)) && (
+                  <CardButton
+                    title="Supplier Ordering / 采购清单"
+                    desc="Manage suppliers, order drafts and purchasing"
+                    href="/manager/supply-list"
+                  />
+                )}
             </div>
           </SectionBlock>
         )}
