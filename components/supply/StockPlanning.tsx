@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { addDays, melbourneDay } from "../../lib/supply/delivery";
+import { addDays, melbourneDay, profileSummary } from "../../lib/supply/delivery";
 import { decimal, key, priceFor, validDate, type Data, type Draft, type Order } from "../../lib/supply/model";
 import { outstanding, purchaseHistory, recordReceipt, stockItem, stockKey, stockQty, stockRecords, suggestOrder, uniqueOrders, type ReorderSettings, type StockAdjustment } from "../../lib/supply/stock";
 import type { Product } from "../../lib/supply/catalog";
@@ -28,7 +28,7 @@ export function PurchaseHistory({ data, store, supplier, busy, commit, onStatus 
   }
   return <>
     <section className={styles.card}>
-      <h2>Purchase history · {supplier}</h2>
+      <h2>采购记录 · {supplier}</h2>
       <p>Quantities from orders marked as placed. Weekly averages cover the selected date range. Receipt and usage data are separate.</p>
       <div className={styles.grid}>
         <label>Purchase period from<input type="date" value={from} onChange={e => setFrom(e.target.value)} /></label>
@@ -46,7 +46,7 @@ export function PurchaseHistory({ data, store, supplier, busy, commit, onStatus 
         </article>)}
     </section>
     <section className={styles.card}>
-      <h2>Placed orders</h2>
+      <h2>已下单</h2>
       {orders.map(order => <details key={order.id}><summary>{order.number || "No order number"} · {melbourneDay(new Date(order.at))}</summary>
         <p>Requested delivery: {order.requestedDelivery || "Unrecorded"}</p>
         <form onSubmit={e => {
@@ -67,6 +67,18 @@ export function PurchaseHistory({ data, store, supplier, busy, commit, onStatus 
       {!orders.length && <p>No active placed orders.</p>}
       {data.orders.filter(o => o.store === store && o.supplier === supplier && o.cancelledAt).map(o =>
         <p key={o.id}>Cancelled · {o.number || melbourneDay(new Date(o.at))} · snapshot retained</p>)}
+      <details><summary>原始采购快照</summary>
+        {data.orders.filter(order => order.store === store && order.supplier === supplier).map(record => <details key={record.id}>
+          <summary>{melbourneDay(new Date(record.at))} · {record.number || "无订单号"} · {record.lines.length} 项</summary>
+          <p>希望送货日期：{record.requestedDelivery || "未记录"}</p>
+          {record.supplierRules && <p>下单时供应商规则：{profileSummary(record.supplierRules)}</p>}
+          {record.email && <details><summary>订购邮件快照</summary>
+            <p>{record.email.recipient}</p><p>{record.email.subject}</p><p className={styles.source}>{record.email.body}</p>
+          </details>}
+          {record.note && <p>{record.note}</p>}
+          {record.lines.map(line => <p key={line.id}>{line.qty} {line.unit} · {line.name} · {line.pack ?? "规格待确认"} · {line.price?.amount ?? "价格待确认"}{line.price?.currency ? ` ${line.price.currency}` : ""}{line.note && ` · ${line.note}`}{line.categoryAtOrder && ` · ${line.categoryAtOrder}`}</p>)}
+        </details>)}
+      </details>
     </section>
   </>;
 }

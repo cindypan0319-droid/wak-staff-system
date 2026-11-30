@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { categories, categoryOrder, type ProductCategory } from "../../lib/supply/categories";
+import { purchaseCategoryLabels, categoryOrder, type ProductCategory } from "../../lib/supply/categories";
 import { canonical, key, priceFor, type Data } from "../../lib/supply/model";
 import type { Product } from "../../lib/supply/catalog";
 import { findProductDuplicate, supplierNames, validateManualProduct, type ProductInput } from "../../lib/supply/manual-products";
@@ -7,19 +7,22 @@ import { ProductDetailsEditor } from "./ProductDetails";
 import type { Commit } from "./SupplyOrder";
 import styles from "../../styles/Supply.module.css";
 
-export function CatalogueProductEditor({ data, store, supplier, product, busy, commit, onClose, onSaved }: {
+export function CatalogueProductEditor({ data, store, supplier, product, busy, commit, onClose, onSaved, role, shared, photosFirst }: {
   data: Data; store: string; supplier: string; product?: Product; busy: boolean; commit: Commit;
-  onClose: () => void; onSaved?: (supplier: string) => void;
+  onClose: () => void; onSaved?: (supplier: string) => void; role?: "OWNER" | "MANAGER"; shared?: boolean; photosFirst?: boolean;
 }) {
   const suppliers = supplierNames(data.catalog.products);
   const currentPrice = product ? priceFor(data, store, product) : null;
   const audited = !!product && data.history.some(record => record.productId === product.id && record.store === store);
-  const [input, setInput] = useState<ProductInput>(() => ({
+  const restrictedPrice = !!product && role === "MANAGER";
+  const lockExistingPrice = audited || restrictedPrice;
+  const [initialInput] = useState<ProductInput>(() => ({
     id: product?.id ?? crypto.randomUUID(), supplier: product?.supplier ?? supplier,
     code: product?.code ?? "", name: product?.name ?? "", pack: product?.pack ?? "", unit: product?.unit ?? "",
     step: product?.step ?? "1", amount: currentPrice?.amount ?? "", currency: currentPrice?.currency ?? product?.referenceTerms?.currency ?? "",
     basis: currentPrice?.basis ?? product?.referenceTerms?.basis ?? "unknown", effective: currentPrice?.effective ?? "", inactive: !!product?.inactive,
   }));
+  const [input, setInput] = useState(initialInput);
   const [newSupplier, setNewSupplier] = useState(!product && !suppliers.length);
   const [newName, setNewName] = useState("");
   const [category, setCategory] = useState<ProductCategory | "">(product ? data.productPreferences?.[product.id]?.category ?? "" : "");
@@ -33,7 +36,7 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
   }
   const fields = <fieldset disabled={busy}>
     <div className={styles.grid}>
-      {product ? <p>供应商 / Supplier <strong>{product.supplier}</strong></p> : <>
+      {product ? <p>供应商：<strong>{product.supplier}</strong></p> : <>
         <label>商品供应商 / Product supplier<select aria-label="Product supplier" value={newSupplier ? "__new__" : input.supplier}
           onChange={event => { setNewSupplier(event.target.value === "__new__"); change({ supplier: event.target.value }); }}>
           <option value="">Choose supplier</option>
@@ -44,41 +47,43 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
           setNewName(event.target.value); setDirty(true); setAck(false);
         }} /></label>}
       </>}
-      <label>Product name<input maxLength={200} value={input.name} onChange={event => change({ name: event.target.value })} /></label>
-      <label>Product SKU (optional)<input maxLength={80} value={input.code} onChange={event => change({ code: event.target.value })} /></label>
-      <label>Product category<select aria-label="Product catalogue category" value={category} onChange={event => {
+      <label>原商品名称<input maxLength={200} value={input.name} onChange={event => change({ name: event.target.value })} /></label>
+      <label>商品编码（可选）<input maxLength={80} value={input.code} onChange={event => change({ code: event.target.value })} /></label>
+      <label>分类<select aria-label="分类" value={category} onChange={event => {
         setCategory(event.target.value as ProductCategory | ""); setDirty(true);
-      }}><option value="">Automatic suggestion</option>
-        {categoryOrder.map(value => <option value={value} key={value}>{categories[value]}</option>)}
+      }}><option value="">自动分类</option>
+        {categoryOrder.map(value => <option value={value} key={value}>{purchaseCategoryLabels[value]}</option>)}
       </select></label>
-      <label>Pack / specification<input maxLength={160} value={input.pack} onChange={event => change({ pack: event.target.value })} /></label>
-      <label>Purchase unit<input maxLength={40} value={input.unit} placeholder="e.g. BAG, CTN or KG" onChange={event => change({ unit: event.target.value })} /></label>
-      <label>Quantity increment<input inputMode="decimal" value={input.step} onChange={event => change({ step: event.target.value })} /></label>
-      <label>Reference price<input inputMode="decimal" disabled={audited} placeholder="Unknown if blank" value={input.amount} onChange={event => change({ amount: event.target.value })} /></label>
-      <label>Reference currency<input maxLength={3} disabled={audited} placeholder="e.g. AUD" value={input.currency} onChange={event => change({ currency: event.target.value })} /></label>
-      <label>Reference GST basis<select aria-label="Reference GST basis" value={input.basis} disabled={audited} onChange={event => change({ basis: event.target.value as ProductInput["basis"] })}>
-        <option value="unknown">Unknown</option><option value="net">Ex GST</option><option value="gross">Incl GST</option>
+      <label>规格<input maxLength={160} value={input.pack} onChange={event => change({ pack: event.target.value })} /></label>
+      <label>购买单位<input maxLength={40} value={input.unit} placeholder="例如 BAG、CTN 或 KG" onChange={event => change({ unit: event.target.value })} /></label>
+      <label>购买数量步长<input inputMode="decimal" value={input.step} onChange={event => change({ step: event.target.value })} /></label>
+      <label>参考单价<input inputMode="decimal" disabled={lockExistingPrice} placeholder="留空为未知" value={input.amount} onChange={event => change({ amount: event.target.value })} /></label>
+      <label>币种<input maxLength={3} disabled={lockExistingPrice} placeholder="例如 AUD" value={input.currency} onChange={event => change({ currency: event.target.value })} /></label>
+      <label>GST 口径<select aria-label="GST 口径" value={input.basis} disabled={lockExistingPrice} onChange={event => change({ basis: event.target.value as ProductInput["basis"] })}>
+        <option value="unknown">待确认</option><option value="net">未含 GST</option><option value="gross">含 GST</option>
       </select></label>
-      <label>Price effective date (optional)<input type="date" disabled={audited} value={input.effective} onChange={event => change({ effective: event.target.value })} /></label>
+      <label>价格生效日期（可选）<input type="date" disabled={lockExistingPrice} value={input.effective} onChange={event => change({ effective: event.target.value })} /></label>
     </div>
-    {audited && <p>The current price comes from an approved invoice. Use invoice review for price changes.</p>}
-    {product && <label className={styles.check}><input type="checkbox" checked={input.inactive} onChange={event => change({ inactive: event.target.checked })} /> Make product inactive</label>}
+    {audited ? <p>当前价格来自已审核发票，请在发票审核中调整。</p> : restrictedPrice && <p>现有商品的参考价格仅店主可修改。</p>}
+    {product && <label className={styles.check}><input type="checkbox" checked={input.inactive} onChange={event => change({ inactive: event.target.checked })} /> 停用商品</label>}
     {duplicate?.type === "code" && <p role="alert">This supplier already has SKU {duplicate.product.code}: {duplicate.product.name}.</p>}
     {duplicate?.type === "possible" && <>
       <p>Possible duplicate: {duplicate.product.name} · {duplicate.product.pack || "Pack unconfirmed"}.</p>
       <label className={styles.check}><input type="checkbox" checked={ack} onChange={event => setAck(event.target.checked)} /> Save as a separate product</label>
     </>}
   </fieldset>;
-  return <ProductDetailsEditor product={product} title={product ? "编辑采购商品 / Edit catalogue product" : "＋添加商品 / Add product"}
+  return <ProductDetailsEditor product={product} title={product ? "编辑商品" : "添加商品"}
     initial={product ? data.productDetails?.[product.id] : undefined} initialPhotos={product ? data.productPhotos?.[product.id] : undefined}
-    busy={busy} extraFields={fields} extraDirty={dirty} onClose={onClose} showPhotosFirst={false}
+    busy={busy} extraFields={product ? <details><summary>采购资料与分类</summary>{fields}</details> : fields}
+    extraDirty={dirty} onClose={onClose} showPhotosFirst={!!photosFirst} shared={shared}
     onSave={async (details, photos) => {
       if (duplicate?.type === "code") throw new Error("Choose a different SKU. The existing product has been kept.");
       if (duplicate?.type === "possible" && !ack) throw new Error("Review the possible duplicate and confirm if you want to save a separate product.");
-      const preserveOldZero = !!currentPrice && /^0+(\.0+)?$/.test(currentPrice.amount) &&
-        input.amount === currentPrice.amount && input.currency === (currentPrice.currency ?? "") && input.basis === currentPrice.basis;
-      const keepPrice = audited || preserveOldZero;
-      const updated = validateManualProduct({ ...input, supplier: supplierValue }, product, keepPrice);
+      const priceEdited = (["amount", "currency", "basis", "effective"] as const).some(field => input[field] !== initialInput[field]);
+      const keepPrice = !!product && (lockExistingPrice || !priceEdited);
+      // Editing photos, aliases, notes or category must not alter or re-validate old catalogue fields.
+      const updated = product && JSON.stringify(initialInput) === JSON.stringify(input) ? product :
+        validateManualProduct({ ...input, supplier: supplierValue }, product, keepPrice);
       const products = product ? data.catalog.products.map(row => row.id === updated.id ? updated : row) : [...data.catalog.products, updated];
       const prices = { ...data.prices };
       if (!keepPrice) delete prices[key(store, updated.id)];
@@ -87,7 +92,7 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
         productDetails: { ...data.productDetails, [updated.id]: details },
         productPhotos: { ...data.productPhotos, [updated.id]: photos },
         productPreferences: { ...data.productPreferences, [updated.id]: { ...data.productPreferences?.[updated.id], category: category || undefined } },
-      }, product ? "Product updated in this browser." : "Product added to the supplier catalogue.");
+      }, product ? "商品资料已保存。" : "商品已添加。");
       if (ok) onSaved?.(updated.supplier);
       return ok;
     }} />;

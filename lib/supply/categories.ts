@@ -15,6 +15,11 @@ export const categories = {
   uncategorized: "Uncategorized",
 } as const;
 export type ProductCategory = keyof typeof categories;
+export const purchaseCategoryLabels: Record<ProductCategory, string> = {
+  sauces: "酱汁与沙拉酱", seafood: "鱼与海鲜", seasonings: "粉类与调味料", potatoes: "薯条与薯类",
+  dairy: "奶制品与蛋类", meat: "肉类与禽类", dry: "谷物与干货", produce: "蔬菜与腌制品",
+  drinks: "饮品", sweets: "甜品", supplies: "包装与清洁", uncategorized: "待分类",
+};
 export type ProductPreference = { category?: ProductCategory; favorite?: boolean };
 export const categoryOrder = Object.keys(categories) as ProductCategory[];
 type Classifiable = Pick<Product, "name" | "pack" | "unit" | "description">;

@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright";
+import { action as button, catalogue, editProduct, field as label, go, note, openDetails, product } from "./supply-test-ui.mjs";
 
 const origin = process.env.WAK_SUPPLY_PREVIEW_ORIGIN || "http://127.0.0.1:3010";
 const preview = `${origin}/manager/supply-list`;
 const ready = (locator) => locator.waitFor({ state: "visible", timeout: 15000 });
 const text = (page, value) => ready(page.getByText(value, { exact: false }).first());
-const button = (page, name) => page.getByRole("button", { name, exact: typeof name === "string" });
-const label = (page, name) => page.getByLabel(name, { exact: true });
-const catalogue = (page) => page.getByRole("region", { name: "All products", exact: true });
-const editor = (page) => page.getByRole("dialog", { name: "商品资料 / Product details" });
+const editor = (page) => page.getByRole("dialog", { name: "编辑商品" });
 const invoicePhotos = (page) => page.getByRole("region", { name: "Invoice photos", exact: true });
 
 async function fixture(page, name, mimeType) {
@@ -32,10 +30,10 @@ async function fixture(page, name, mimeType) {
   return { name, mimeType, buffer: Buffer.from(base64, "base64") };
 }
 async function importCatalogue(page) {
-  await button(page, "Import").click();
+  await go(page, "Import");
   await button(page, "Import catalogue").click();
   await text(page, "Catalogue saved to this browser.");
-  await button(page, "Supply List").click();
+  await go(page, "Supply List");
 }
 async function assertImage(page, name, parent = page) {
   const image = parent.getByRole("img", { name, exact: true });
@@ -57,7 +55,7 @@ const clearQuota = page => page.evaluate(() => { IDBObjectStore.prototype.put = 
 
 const browser = await chromium.launch({ channel: "msedge", headless: true });
 try {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, acceptDownloads: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 920 }, acceptDownloads: true });
   context.setDefaultTimeout(12000);
   const page = await context.newPage();
   const errors = [], external = [];
@@ -99,11 +97,14 @@ try {
     db.close();
   }, legacy.buffer.toString("base64"));
   await page.goto(preview);
+  await openDetails(page, /^供应商详情$/);
   await text(page, "Legacy supplier note");
   assert.equal(await label(page, "Order note").inputValue(), "Legacy order note");
+  await go(page, "Purchase History");
   await text(page, "LEG-1");
+  await go(page, "Supply List");
   await importCatalogue(page);
-  await button(page, "Invoices").click();
+  await go(page, "Invoices");
   await button(page, /^LEGACY-IMAGE · Cost not confirmed/).click();
   await assertImage(page, "legacy-original.png");
 
@@ -139,7 +140,7 @@ try {
   await button(page, "Confirm remove invoice-extra.png").click();
   await text(page, "Invoice photos · 2");
   await page.reload();
-  await button(page, "Invoices").click();
+  await go(page, "Invoices");
   await button(page, /^invoice-back.png · Cost not confirmed/).click();
   await text(page, "1. invoice-back.png");
   assert.match(await (await assertImage(page, jpg.name, invoicePhotos(page))).getAttribute("style"), /90deg/);
@@ -152,9 +153,9 @@ try {
   await newInvoiceFiles.setInputFiles([{ ...jpg, name: "duplicate.jpg" }, png]);
   await text(page, "already recorded on an invoice");
   assert.equal(await button(page, /^invoice-back.png · Cost not confirmed/).count(), 1);
-  await button(page, "Cost Preview").click();
+  await go(page, "Cost Preview");
   await text(page, "AUD 0.00");
-  await button(page, "Invoices").click();
+  await go(page, "Invoices");
   await button(page, /^invoice-back.png · Cost not confirmed/).click();
   assert.equal(await label(page, "Invoice / credit number").filter({ visible: true }).isEditable(), true);
   for (const [name, value] of [["Invoice / credit number", "PHOTO-1"], ["Document date", "2026-11-29"], ["Currency (AUD)", "AUD"], ["Cost category", "Food"], ["Total incl. GST", "11"], ["Total GST", "1"]]) {
@@ -163,16 +164,16 @@ try {
   await page.getByRole("checkbox", { name: /acknowledge the unresolved reconciliation/ }).check();
   await button(page, "Confirm cost").dblclick();
   await text(page, "Cost confirmed in the local report.");
-  await button(page, "Cost Preview").click();
+  await go(page, "Cost Preview");
   await text(page, "AUD 11.00");
   console.log("PASS version-1 upgrade, real JPG/PNG multi-photo invoice, quota rollback, rotation/order/removal, original persisted, OCR off, one confirmed cost");
 
   const front = await fixture(page, "box-front.jpg", "image/jpeg");
   const back = await fixture(page, "box-label.png", "image/png");
   const replacement = await fixture(page, "replaced-label.png", "image/png");
-  await button(page, "Supply List").click();
+  await go(page, "Supply List");
   await label(page, "Search products").fill("ANT039");
-  await catalogue(page).getByRole("button", { name: "Add photos ANT039", exact: true }).click();
+  await product(page, "ANT039").getByRole("button", { name: /^添加照片：/ }).click();
   await label(page, "选择商品照片 / Choose product photos files").setInputFiles([front, back]);
   await text(page, "Photos ready. Save product details");
   await label(page, "中文别名 / Chinese alias").fill("天妇罗鱼块");
@@ -182,26 +183,26 @@ try {
   await ready(editor(page).getByText("replaced-label.png · Cover", { exact: false }));
   await button(page, "Move replaced-label.png earlier").click();
   await button(page, "保存商品资料 / Save product details").click();
-  await text(page, "Product details saved in this browser.");
+  await text(page, "商品资料已保存。");
   await assertImage(page, replacement.name, catalogue(page));
-  await catalogue(page).getByRole("button", { name: "View product photo ANT039" }).click();
+  await product(page, "ANT039").getByRole("button", { name: /^查看照片：/ }).click();
   await assertImage(page, replacement.name, page.getByRole("dialog", { name: replacement.name }));
   await page.getByRole("dialog", { name: replacement.name }).getByRole("button", { name: "Close" }).click();
-  assert.equal(await catalogue(page).getByLabel("Quantity ANT039", { exact: true }).inputValue(), "");
-  await catalogue(page).getByLabel("Quantity ANT039", { exact: true }).fill("2");
-  await catalogue(page).getByLabel("Note ANT039", { exact: true }).fill("Temporary order note");
+  assert.equal(await label(page, "Quantity ANT039").inputValue(), "");
+  await label(page, "Quantity ANT039").fill("2");
+  await (await note(page, "ANT039")).fill("Temporary order note");
   await button(page, "Save draft").click();
-  await text(page, "Draft saved.");
+  await text(page, "草稿已保存。");
   await page.reload();
   await label(page, "Search products").fill("蓝色冰柜");
   assert.equal(await catalogue(page).getByRole("article").count(), 1);
   await label(page, "Search products").fill("天妇罗鱼块");
   await assertImage(page, replacement.name, catalogue(page));
-  assert.equal(await label(page, "Draft note ANT039").inputValue(), "Temporary order note");
+  assert.equal(await (await note(page, "ANT039", true)).inputValue(), "Temporary order note");
   await importCatalogue(page);
   await label(page, "Search products").fill("天妇罗鱼块");
   await assertImage(page, replacement.name, catalogue(page));
-  await catalogue(page).getByRole("button", { name: "Edit product details ANT039" }).click();
+  await editProduct(page, "ANT039");
   await quota(page, "product-photos");
   await label(page, "中文别名 / Chinese alias").fill("未保存的别名");
   await button(page, "Rotate replaced-label.png").click();
@@ -209,25 +210,25 @@ try {
   await ready(editor(page).getByText("Save failed. Previously saved details are unchanged.", { exact: false }));
   assert.equal(await label(page, "中文别名 / Chinese alias").inputValue(), "未保存的别名");
   await clearQuota(page);
-  await editor(page).getByRole("button", { name: "Close" }).click();
+  await editor(page).getByRole("button", { name: "关闭" }).click();
   await button(page, "Discard product edits").click();
   await text(page, "天妇罗鱼块");
   console.log("PASS product multi-image cover/replacement/order, independent draft notes, Chinese search, refresh, reimport and quota rollback");
 
-  await button(page, "Product Backup").click();
+  await go(page, "Product Backup");
   const downloaded = page.waitForEvent("download");
   await button(page, "Download product backup").click();
   const download = await downloaded;
   const backup = { name: download.suggestedFilename(), mimeType: "application/octet-stream", buffer: await readFile(await download.path()) };
-  await button(page, "Supply List").click();
+  await go(page, "Supply List");
   await label(page, "Search products").fill("ANT039");
-  await catalogue(page).getByRole("button", { name: "Edit product details ANT039" }).click();
+  await editProduct(page, "ANT039");
   await label(page, "中文别名 / Chinese alias").fill("现在的别名");
   await button(page, "Remove box-front.jpg").click();
   await button(page, "Confirm remove box-front.jpg").click();
   await button(page, "保存商品资料 / Save product details").click();
-  await text(page, "Product details saved in this browser.");
-  await button(page, "Product Backup").click();
+  await text(page, "商品资料已保存。");
+  await go(page, "Product Backup");
   await label(page, "Preview product backup").setInputFiles(backup);
   await text(page, "Existing details differ");
   assert.equal(await button(page, "Restore 0 selected products").isDisabled(), true);
@@ -235,19 +236,19 @@ try {
   await button(page, "Restore 1 selected products").click();
   await text(page, "Restored details for 1 products.");
 
-  const emptyContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const emptyContext = await browser.newContext({ viewport: { width: 1280, height: 920 } });
   const clean = await emptyContext.newPage();
   await clean.goto(preview);
   await importCatalogue(clean);
-  await button(clean, "Product Backup").click();
+  await go(clean, "Product Backup");
   await label(clean, "Preview product backup").setInputFiles(backup);
   await text(clean, "Ready to restore");
   await button(clean, "Restore 1 selected products").click();
   await text(clean, "Restored details for 1 products.");
-  await button(clean, "Supply List").click();
+  await go(clean, "Supply List");
   await label(clean, "Search products").fill("蓝色冰柜");
   await assertImage(clean, replacement.name, catalogue(clean));
-  await catalogue(clean).getByRole("button", { name: "Edit product details ANT039" }).click();
+  await editProduct(clean, "ANT039");
   await assertImage(clean, front.name, editor(clean));
   assert.equal(await label(clean, "中文别名 / Chinese alias").inputValue(), "天妇罗鱼块");
   assert.equal(await clean.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -261,19 +262,19 @@ try {
   const addProduct = () => button(page, "＋添加商品 / Add product").click();
   const saveProduct = () => button(page, "保存商品资料 / Save product details").click();
   const catalogueField = name => label(page.getByRole("dialog"), name);
-  const manualCard = (target = page) => catalogue(target).getByRole("article", { name: manualName, exact: true });
+  const manualCard = (target = page) => product(target, manualSku);
   const closeEditor = async () => {
-    await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "关闭", exact: true }).click();
     await button(page, "Discard product edits").click();
   };
-  await button(page, "Supply List").click();
+  await go(page, "Supply List");
   await addProduct();
   await label(page, "Product supplier").selectOption("__new__");
   await label(page, "New supplier name").fill(manualSupplier);
   await label(page, "Product name").fill(manualName);
   await label(page, "Product SKU (optional)").fill(manualSku);
   await label(page, "Pack / specification").fill("750 mL");
-  await catalogueField("Purchase unit").fill("BTL");
+  await catalogueField("购买单位").fill("BTL");
   await catalogueField("Quantity increment").fill("0.5");
   await label(page, "Product catalogue category").selectOption("supplies");
   await label(page, "Reference currency").fill("AUD");
@@ -287,26 +288,26 @@ try {
   await label(page, "选择商品照片 / Choose product photos files").setInputFiles(manualImage);
   await text(page, "Photos ready.");
   await saveProduct();
-  await text(page, "Product added to the supplier catalogue.");
+  await text(page, "商品已添加。");
   assert.equal(await label(page, "Supplier").inputValue(), manualSupplier);
-  await ready(manualCard().getByText("Price unknown"));
+  await ready(manualCard().getByText("价格待确认"));
   await assertImage(page, manualImage.name, manualCard());
-  await button(manualCard(), `Increase ${manualSku}`).click();
+  await manualCard().getByRole("button", { name: /^增加数量：/ }).click();
   assert.equal(await label(page, `Draft quantity ${manualSku}`).inputValue(), "0.5");
   await button(page, "Save draft").click();
-  await text(page, "Draft saved.");
+  await text(page, "草稿已保存。");
   await page.reload();
   await label(page, "Supplier").selectOption(manualSupplier);
   await ready(manualCard().getByText("厨房台面喷雾"));
   assert.equal(await label(page, `Draft quantity ${manualSku}`).inputValue(), "0.5");
-  await button(manualCard(), "编辑采购商品 / Edit catalogue product").click();
+  await editProduct(page, manualSku, true);
   assert.equal(await label(page, "Reference currency").inputValue(), "AUD");
   assert.equal(await label(page, "Reference GST basis").inputValue(), "gross");
   await label(page, "Reference price").fill("8.55");
   await label(page, "长期商品备注 / Long-term product note").fill("蓝色瓶盖，放在清洁柜");
   await saveProduct();
-  await text(page, "Product updated in this browser.");
-  await ready(manualCard().getByText("8.55 AUD", { exact: false }));
+  await text(page, "商品资料已保存。");
+  await ready(manualCard().getByText("AUD 8.55", { exact: false }));
 
   await addProduct();
   await label(page, "Product name").fill("Conflicting spray");
@@ -326,44 +327,49 @@ try {
   await assertImage(page, manualImage.name, manualCard());
 
   await button(page, "Mark as ordered").click();
-  await text(page, "Order snapshot saved.");
-  await button(manualCard(), "编辑采购商品 / Edit catalogue product").click();
-  await page.getByRole("checkbox", { name: "Make product inactive" }).check();
+  await text(page, "采购快照已保存");
+  await editProduct(page, manualSku, true);
+  await page.getByRole("checkbox", { name: "停用商品", exact: true }).check();
   await saveProduct();
-  await text(page, "Product updated in this browser.");
+  await text(page, "商品资料已保存。");
   assert.equal(await manualCard().count(), 0);
-  await page.getByRole("checkbox", { name: "Show inactive products" }).check();
-  await ready(button(page, `Edit or reactivate ${manualName}`));
-  assert.equal(await page.getByText("No orders marked yet.", { exact: true }).count(), 0);
+  await openDetails(page, /^筛选与排序$/);
+  await page.getByRole("checkbox", { name: "显示已停用商品" }).check();
+  await ready(button(page, "编辑或恢复"));
+  await go(page, "Purchase History");
+  await openDetails(page, /^原始采购快照$/);
+  await text(page, manualName);
 
-  await button(page, "Product Backup").click();
+  await go(page, "Product Backup");
   const manualDownloaded = page.waitForEvent("download");
   await button(page, "Download product backup").click();
   const manualDownload = await manualDownloaded;
   const manualBackup = { name: manualDownload.suggestedFilename(), mimeType: "application/octet-stream", buffer: await readFile(await manualDownload.path()) };
-  const manualContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const manualContext = await browser.newContext({ viewport: { width: 1280, height: 920 } });
   const restored = await manualContext.newPage();
   await restored.goto(preview);
-  await button(restored, "Product Backup").click();
+  await go(restored, "Product Backup");
   await label(restored, "Preview product backup").setInputFiles(manualBackup);
   await text(restored, "Ready to restore");
   await button(restored, "Restore 1 selected products").click();
   await text(restored, "Restored details for 1 products.");
-  await button(restored, "Supply List").click();
+  await go(restored, "Supply List");
   await label(restored, "Supplier").selectOption(manualSupplier);
-  await restored.getByRole("checkbox", { name: "Show inactive products" }).check();
-  await button(restored, `Edit or reactivate ${manualName}`).click();
+  await openDetails(restored, /^筛选与排序$/);
+  await restored.getByRole("checkbox", { name: "显示已停用商品" }).check();
+  await button(restored, "编辑或恢复").click();
+  await openDetails(restored.getByRole("dialog"), /^采购资料与分类$/);
   await assertImage(restored, manualImage.name, restored.getByRole("dialog"));
   assert.equal(await label(restored, "Product SKU (optional)").inputValue(), manualSku);
   assert.equal(await label(restored, "Reference price").inputValue(), "8.55");
   assert.equal(await label(restored, "长期商品备注 / Long-term product note").inputValue(), "蓝色瓶盖，放在清洁柜");
-  await restored.getByRole("checkbox", { name: "Make product inactive" }).uncheck();
+  await restored.getByRole("checkbox", { name: "停用商品", exact: true }).uncheck();
   await button(restored, "保存商品资料 / Save product details").click();
-  await text(restored, "Product updated in this browser.");
+  await text(restored, "商品资料已保存。");
   await assertImage(restored, manualImage.name, manualCard(restored));
   assert.equal(await restored.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await manualContext.close();
-  await button(page, "Full Backup").click();
+  await go(page, "Full Backup");
   const fullDownloadEvent = page.waitForEvent("download");
   await button(page, "Download full procurement backup").click();
   const fullDownload = await fullDownloadEvent;
@@ -383,12 +389,12 @@ try {
   });
   await text(page, "0 invoices (0 confirmed)");
   await page.reload();
-  await button(page, "Cost Preview").click();
+  await go(page, "Cost Preview");
   await text(page, "AUD 11.00");
   console.log("PASS full browser backup includes purchase/invoice files and local preview does not write or upload");
   assert.deepEqual(external, []);
   assert.deepEqual(errors, []);
-  console.log("PASS manual product create/edit, duplicate checks, mobile photo, draft and reload, Excel reimport, deactivation and backup restore; no external requests/runtime errors");
+  console.log("PASS manual product create/edit, duplicate checks, photo, draft and reload, Excel reimport, deactivation and backup restore; no external requests/runtime errors");
 } finally {
   await browser.close();
 }

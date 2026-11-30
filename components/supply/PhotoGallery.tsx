@@ -50,16 +50,18 @@ export function PhotoImage({ photo, expanded = false }: { photo: Photo; expanded
   </span>;
 }
 
-export function LocalDialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function LocalDialog({ title, onClose, children, closeLabel = "Close", className, closeDisabled }: {
+  title: string; onClose: () => void; children: ReactNode; closeLabel?: string; className?: string; closeDisabled?: boolean;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const element = dialog.current;
     element?.showModal();
     return () => element?.close();
   }, []);
-  return <dialog className={styles.localDialog} ref={dialog} aria-label={title}
-    onCancel={event => { event.preventDefault(); onClose(); }}>
-    <div className={styles.dialogHeading}><h2>{title}</h2><button type="button" onClick={onClose}>Close</button></div>
+  return <dialog className={className ? `${styles.localDialog} ${className}` : styles.localDialog} ref={dialog} aria-label={title}
+    onCancel={event => { event.preventDefault(); if (!closeDisabled) onClose(); }}>
+    <div className={styles.dialogHeading}><h2>{title}</h2><button type="button" disabled={closeDisabled} onClick={onClose}>{closeLabel}</button></div>
     {children}
   </dialog>;
 }
