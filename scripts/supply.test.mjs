@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { draftsBeforeLeaving } from "../lib/supply/draft-review.ts";
 import { test } from "node:test";
 import { emptyData, emptyDraft, key, quantity, estimate, snapshot, approveCost, comparePrice, duplicateCosts, matchProduct, mergeCatalog, totalCost } from "../lib/supply/model.ts";
 import { readCatalog } from "../lib/supply/catalog.ts";
@@ -20,6 +21,28 @@ const manualInput = {
   id: "1a6fac0c-8dd2-4d60-abfe-3dcadaeb6bca", supplier: "Demo supplier", code: "MAN-01", name: "Teriyaki sauce",
   pack: "750 mL", unit: "BTL", step: "0.5", amount: "", currency: "AUD", basis: "net", effective: "", inactive: false,
 };
+
+test("save before leaving keeps existing drafts, saves all edited suppliers, and rejects invalid edits atomically", () => {
+  const data = emptyData(), store = "MOOROOLBARK";
+  const fish = validateManualProduct(manualInput);
+  const other = validateManualProduct({ ...manualInput, id: "other", supplier: "Second supplier", step: "1" });
+  data.catalog.products = [fish, other];
+  const fishScope = key(store, fish.supplier), otherScope = key(store, other.supplier);
+  const existingScope = key(store, "Other saved supplier");
+  data.draft[existingScope] = { ...emptyDraft(), note: "Keep this" };
+  const first = { ...emptyDraft(), lines: { [fish.id]: { qty: "1.5", note: "Keep note" } }, requestedDelivery: "2026-12-03" };
+  const second = { ...emptyDraft(), lines: { [other.id]: { qty: "4", note: "" } } };
+  const merged = draftsBeforeLeaving(data, store, { [fishScope]: first, [otherScope]: second });
+  assert.equal(merged.draft[fishScope], first);
+  assert.equal(merged.draft[otherScope], second);
+  assert.equal(merged.draft[existingScope], data.draft[existingScope]);
+  assert.throws(() => draftsBeforeLeaving(data, store, {
+    [fishScope]: first, [otherScope]: { ...second, lines: { [other.id]: { qty: "2.5", note: "" } } },
+  }), /Second supplier/);
+  assert.throws(() => draftsBeforeLeaving(data, store, { [fishScope]: { ...first, requestedDelivery: "2026-02-31" } }), /送货日期/);
+  assert.throws(() => draftsBeforeLeaving(data, store, { [key("OTHER", fish.supplier)]: first }), /门店/);
+  assert.deepEqual(Object.keys(data.draft), [existingScope]);
+});
 
 test("manual catalogue validates prices, rate terms and supplier-scoped duplicates", () => {
   const manual = validateManualProduct(manualInput);

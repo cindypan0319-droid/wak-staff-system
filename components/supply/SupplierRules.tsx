@@ -7,6 +7,20 @@ import { emailTemplateFields } from "../../lib/supply/order-email";
 
 const emptyCutoff: Cutoff = { mode: "relative", daysBefore: "", weekday: 1, time: "" };
 const shortDay = (value: string) => /^\d{1,2}$/.test(value);
+const week = ["日", "一", "二", "三", "四", "五", "六"];
+function conciseRules(profile?: SupplierProfile) {
+  if (!profile) return [];
+  const delivery = profile.cadence === "on_demand" ? "按需送货" : profile.cadence === "other" ? profile.scheduleNote :
+    profile.days?.length ? `${profile.cadence === "fortnightly" ? "隔周" : ""}${profile.days.map(day => `周${week[day]}`).join("、")}送货` : undefined;
+  const cutoff = profile.cutoff;
+  const overrides = Object.values(profile.byDay ?? {}).some(Boolean);
+  const deadline = cutoff && !overrides ? (cutoff.mode === "weekday" ? `周${week[cutoff.weekday]} ${cutoff.time} 截单` :
+    `${cutoff.daysBefore === "0" ? "送货当天" : `送货前 ${cutoff.daysBefore} 天`} ${cutoff.time} 截单`) :
+    overrides ? "截单时间随送货日而定" : undefined;
+  return [delivery, deadline,
+    profile.minimum?.trim() && `最低 ${profile.amountCurrency || "AUD"} ${profile.minimum}`,
+    profile.minQuantity?.trim() && profile.minUnit && `最少 ${profile.minQuantity} ${profile.minUnit}`].filter(Boolean);
+}
 function validate(profile: SupplierProfile) {
   if (profile.url) {
     try { if (!["http:", "https:"].includes(new URL(profile.url).protocol)) throw new Error(); }
@@ -36,26 +50,48 @@ function validate(profile: SupplierProfile) {
 export function SupplierRules({ saved, products, busy, onSave, shared }: { saved?: SupplierProfile; products: Product[]; busy: boolean; onSave: (profile: SupplierProfile) => Promise<boolean>; shared?: boolean }) {
   const [profile, setProfile] = useState<SupplierProfile>(saved ?? { url: "", note: "" });
   const [error, setError] = useState("");
+  const [editing, setEditing] = useState(false);
+  const summary = conciseRules(saved);
   const set = (patch: Partial<SupplierProfile>) => { setProfile(previous => ({ ...previous, ...patch })); setError(""); };
   const fields = [
     ["url", "Ordering website", "url"], ["phone", "Ordering phone", "tel"], ["email", "Ordering email", "email"],
     ["other", "Other ordering method", "text"], ["contact", "Contact", "text"], ["effective", "Rules effective date", "date"],
   ] as const;
-  return <section className={styles.card}>
-    <h2>Supplier profile</h2>
-    <p>{saved ? profileSummary(saved) : "Supplier rules unconfirmed."}</p>
-    {saved && <p>{[saved.contact, saved.phone, saved.email, saved.other].filter(Boolean).join(" · ")}</p>}
-    {saved?.note && <p>{saved.note}</p>}
-    <details><summary>Edit supplier profile</summary>
-      <p>Saved {shared ? "for this store" : "in this browser"} and reused for this supplier after refresh. Empty fields stay unconfirmed.</p>
-      <form onSubmit={event => {
+  return <section className={styles.supplierRules} aria-label="供应商规则">
+    <div className={styles.supplierRuleRow}>
+      {!!summary.length && <span>{summary.join(" · ")}</span>}
+      <details><summary>供应商详情</summary>
+        <div className={styles.supplierDetail}>
+          {saved ? <>
+            {profileSummary(saved) && <p>{profileSummary(saved)}</p>}
+            {!![saved.contact, saved.phone, saved.email, saved.other].filter(Boolean).length && <p>{[saved.contact, saved.phone, saved.email, saved.other].filter(Boolean).join(" · ")}</p>}
+            {saved.note && <p>{saved.note}</p>}
+            {saved.url && <p>订购网站：{saved.url}</p>}
+            {saved.effective && <p>规则生效：{saved.effective}</p>}
+            {saved.scheduleNote && <p>{saved.scheduleNote}</p>}
+            {saved.lead && saved.dayType && <p>提前 {saved.lead} {saved.dayType === "business" ? "个工作日" : "天"}</p>}
+            {saved.minQuantity && saved.minUnit && <p>最低数量：{saved.minQuantity} {saved.minUnit} · {saved.minQuantityScope === "product" ? "指定商品" : saved.minQuantityScope === "group" ? "指定商品组" : "整单"}</p>}
+            {saved.freight && <p>记录的运费：{saved.amountCurrency || "AUD"} {saved.freight}</p>}
+            {saved.amountBasis && <p>金额门槛：{saved.amountBasis === "gross" ? "含 GST" : "未含 GST"}</p>}
+            {!!Object.entries(saved.orderEmail ?? {}).filter(([, value]) => value).length && <details><summary>订购邮件模板</summary>
+              {emailTemplateFields.map(([field, label]) => saved.orderEmail?.[field] && <p key={field}><strong>{label}：</strong> {saved.orderEmail[field]}</p>)}
+            </details>}
+          </> : <p>尚未记录供应商规则。</p>}
+          <button type="button" disabled={busy} aria-expanded={editing} onClick={() => {
+            if (!editing) setProfile(saved ?? { url: "", note: "" });
+            setError("");
+            setEditing(!editing);
+          }}>{editing ? "关闭编辑" : "编辑供应商"}</button>
+        </div>
+        {editing && <form className={styles.supplierForm} onSubmit={event => {
         event.preventDefault();
         const candidate = { ...profile, url: profile.url.trim(), email: profile.email?.trim(), minUnit: profile.minUnit?.trim(),
           amountCurrency: profile.amountCurrency?.trim().toUpperCase() || "AUD" };
         const issue = validate(candidate);
         if (issue) setError(issue);
-        else void onSave(candidate);
+        else void onSave(candidate).then(ok => { if (ok) setEditing(false); });
       }}>
+        <p>规则将保留在{shared ? "当前门店" : "本浏览器"}，下次选同一供应商可继续用。留空表示待确认。</p>
         <fieldset disabled={busy}>
           <div className={styles.grid}>
             {fields.map(([field, label, type]) => <label key={field}>{label}<input type={type} value={profile[field] ?? ""} onChange={e => set({ [field]: e.target.value })} /></label>)}
@@ -105,7 +141,7 @@ export function SupplierRules({ saved, products, busy, onSave, shared }: { saved
             <label>Additional supplier notes<textarea value={profile.note} onChange={e => set({ note: e.target.value })} /></label>
           </div>
           <p>Threshold amounts use merchandise only, before freight and discounts. Free-freight thresholds do not block ordering.</p>
-          <details><summary>Order email template</summary>
+          <details><summary>订购邮件模板</summary>
             <p>English by default. Optional placeholders: {"{supplier}, {reference}, {deliveryDate}, {shop}"}. The current draft’s delivery details and items are appended automatically.</p>
             <div className={styles.grid}>{emailTemplateFields.map(([field, label]) => {
               const change = (value: string) => set({ orderEmail: { ...profile.orderEmail, [field]: value } });
@@ -116,10 +152,11 @@ export function SupplierRules({ saved, products, busy, onSave, shared }: { saved
             })}</div>
           </details>
           {error && <p role="alert" className={styles.error}>{error}</p>}
-          <button type="submit">Save supplier profile</button>
+          <button className={styles.primary} type="submit">保存供应商</button>
         </fieldset>
-      </form>
-    </details>
+        </form>}
+      </details>
+    </div>
   </section>;
 }
 

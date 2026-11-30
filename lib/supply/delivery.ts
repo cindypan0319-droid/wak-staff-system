@@ -58,6 +58,11 @@ function cutoffDate(date: string, rule: Cutoff) {
   const gap = (weekday(date) - rule.weekday + 7) % 7;
   return addDays(date, -(gap || 7));
 }
+export function deliveryCutoffAt(profile: SupplierProfile | undefined, date: string) {
+  if (!profile || !validDate(date) || (profile.effective && date < profile.effective)) return null;
+  const rule = profile.byDay?.[weekday(date)] ?? profile.cutoff;
+  return rule ? wallClock(cutoffDate(date, rule), rule.time) : null;
+}
 export function deliveryCheck(profile: SupplierProfile | undefined, date: string, now: Date) {
   const messages: string[] = [];
   if (!validDate(date)) return { eligible: false, known: false, messages: ["Enter a valid requested date."] };
@@ -89,7 +94,7 @@ export function deliveryCheck(profile: SupplierProfile | undefined, date: string
   let cutoffKnown = false;
   if (rule) {
     const lastDate = cutoffDate(date, rule);
-    const clock = wallClock(lastDate, rule.time);
+    const clock = deliveryCutoffAt(profile, date);
     cutoffKnown = !!clock;
     if (!clock) messages.push("Cutoff time is ambiguous or invalid during a Melbourne clock change. Check with the supplier.");
     else if (now >= clock) { eligible = false; messages.push(`Cutoff missed: ${lastDate} at ${rule.time} (Melbourne).`); }
@@ -135,7 +140,7 @@ function comparableTotal(profile: SupplierProfile, lines: Lines) {
   return total;
 }
 
-export function minimumOrderBlocks(profile: SupplierProfile | undefined, lines: Lines, requested: string, now: Date) {
+export function minimumOrderBlocks(profile: SupplierProfile | undefined, lines: Lines, requested: string, now: Date, language: "en" | "zh" = "en") {
   const today = melbourneDay(now);
   if (!profile || (profile.effective && today < profile.effective && (!validDate(requested) || requested < profile.effective))) return [];
   const blocks: string[] = [];
@@ -143,9 +148,13 @@ export function minimumOrderBlocks(profile: SupplierProfile | undefined, lines: 
     const minimum = decimal(profile.minimum);
     const total = comparableTotal(profile, lines), currency = profile.amountCurrency ?? "AUD";
     const tax = profile.amountBasis === "gross" ? "incl. GST" : "ex GST";
-    if (minimum === null) blocks.push("The saved minimum order amount is invalid. Update the supplier rule.");
-    else if (minimum > 0n && total === null) blocks.push(`Cannot verify the minimum amount. Confirm purchase units, prices, and matching ${currency} / GST basis for every line. No unverified conversion is applied.`);
-    else if (total !== null && total < minimum) blocks.push(`Minimum order ${currency} ${money(minimum)} (${tax}); current ${currency} ${money(total)}; short by ${currency} ${money(minimum - total)}. Merchandise only, before freight and discounts.`);
+    if (minimum === null) blocks.push(language === "zh" ? "最低订单金额无效，请修改供应商规则。" : "The saved minimum order amount is invalid. Update the supplier rule.");
+    else if (minimum > 0n && total === null) blocks.push(language === "zh"
+      ? `无法核验最低金额：请确认每项的购买单位、单价、${currency} 币种和 GST 口径。`
+      : `Cannot verify the minimum amount. Confirm purchase units, prices, and matching ${currency} / GST basis for every line. No unverified conversion is applied.`);
+    else if (total !== null && total < minimum) blocks.push(language === "zh"
+      ? `最低 ${currency} ${money(minimum)}（${profile.amountBasis === "gross" ? "含" : "未含"} GST），当前 ${money(total)}，还差 ${money(minimum - total)}。不计运费和折扣。`
+      : `Minimum order ${currency} ${money(minimum)} (${tax}); current ${currency} ${money(total)}; short by ${currency} ${money(minimum - total)}. Merchandise only, before freight and discounts.`);
   }
   if (profile.minQuantity?.trim()) {
     const threshold = decimal(profile.minQuantity, 3), unit = canonical(profile.minUnit ?? "");
@@ -153,15 +162,19 @@ export function minimumOrderBlocks(profile: SupplierProfile | undefined, lines: 
     const ids = profile.minProductIds ?? [];
     const scoped = scope === "order" ? lines : lines.filter(line => ids.includes(line.id));
     const label = scope === "product" ? "for the selected product" : scope === "group" ? "across the selected product group" : "across the order";
+    const scopeLabel = scope === "product" ? "指定商品" : scope === "group" ? "指定商品组" : "整单";
     if (threshold === null || !unit || (scope === "product" && ids.length !== 1) || (scope === "group" && !ids.length)) {
-      blocks.push("The saved minimum quantity is incomplete. Set the scope, products and purchase unit in the supplier profile.");
+      blocks.push(language === "zh" ? "最低数量规则不完整，请确认范围、商品和购买单位。" : "The saved minimum quantity is incomplete. Set the scope, products and purchase unit in the supplier profile.");
     } else if (threshold > 0n) {
       const unclear = scoped.some(line => !line.unit || line.issues.includes("Purchase unit needs confirmation") ||
         (scope !== "order" && canonical(line.unit) !== unit) || quantity(line.qty, line.step) === null);
       const current = scoped.filter(line => canonical(line.unit ?? "") === unit)
         .reduce((sum, line) => sum + (quantity(line.qty, line.step) ?? 0n), 0n);
-      if (unclear) blocks.push(`Cannot verify the minimum quantity ${label}. Confirm eligible units and quantities; unverified unit conversions are not allowed.`);
-      else if (current < threshold) blocks.push(`Minimum ${decimalText(threshold, 3)} ${profile.minUnit} ${label}; current ${decimalText(current, 3)}; short by ${decimalText(threshold - current, 3)}.`);
+      if (unclear) blocks.push(language === "zh" ? `无法核验${scopeLabel}的最低数量，请确认购买单位和数量。` :
+        `Cannot verify the minimum quantity ${label}. Confirm eligible units and quantities; unverified unit conversions are not allowed.`);
+      else if (current < threshold) blocks.push(language === "zh"
+        ? `${scopeLabel}最少 ${decimalText(threshold, 3)} ${profile.minUnit}，当前 ${decimalText(current, 3)}，还差 ${decimalText(threshold - current, 3)}。`
+        : `Minimum ${decimalText(threshold, 3)} ${profile.minUnit} ${label}; current ${decimalText(current, 3)}; short by ${decimalText(threshold - current, 3)}.`);
     }
   }
   return blocks;

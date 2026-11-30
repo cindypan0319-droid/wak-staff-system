@@ -15,8 +15,12 @@ import { CatalogueProductEditor } from "../../components/supply/CatalogueProduct
 import { FullBackup } from "../../components/supply/FullBackup";
 import { SupplyAccess } from "../../components/supply/SupplyAccess";
 import { sharedSupplyStore, type SharedSupplyStore } from "../../lib/supply/shared-store";
+import { draftsBeforeLeaving } from "../../lib/supply/draft-review";
+import { LocalDialog } from "../../components/supply/PhotoGallery";
 import styles from "../../styles/Supply.module.css";
 
+const HOME = "/staff/home";
+const PRIMARY_TABS = [["Supply List", "采购清单"], ["Purchase History", "采购记录"], ["Invoices", "发票"]] as const;
 export const getServerSideProps: GetServerSideProps = async ({ req, res }) => {
   res.setHeader("Cache-Control", "private, no-store");
   if (!allowSupplyDemo(req)) {
@@ -58,7 +62,22 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const [through, setThrough] = useState("");
   const [sourceStore, setSourceStore] = useState("");
   const [draftChoices, setDraftChoices] = useState<Record<string, "current" | "old">>({});
+  const [leaveOpen, setLeaveOpen] = useState(false);
+  const [leaveError, setLeaveError] = useState("");
+  const more = useRef<HTMLDetailsElement>(null);
   const active = useRef(false);
+  const leaving = useRef(false);
+  const hasUnsavedDraft = Object.keys(draftEdits).length > 0;
+  useEffect(() => {
+    if (!hasUnsavedDraft) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (leaving.current) return;
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasUnsavedDraft]);
   useEffect(() => {
     let mounted = true;
     (adapter ? adapter.read().then(result => {
@@ -105,24 +124,64 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const oldStores = storedStores.filter(([code]) => code !== STORE);
   const conflicts = data && sourceStore ? conflictingDrafts(data, sourceStore) : [];
   const draft = draftEdits[scope] ?? data?.draft[scope] ?? emptyDraft();
+  const extraTabs = [
+    ["Stock & Reorder", "库存与补货"],
+    adapter ? ["Cost Reconciliation", "成本核对"] : ["Cost Preview", "成本预览"],
+    ["Product Backup", "商品备份"], ["Full Backup", "完整备份"],
+    ...(!adapter ? [["Import", "导入 Excel"]] : []),
+  ];
+  function selectTab(name: string) {
+    setTab(name);
+    setStatus("");
+    if (more.current) more.current.open = false;
+  }
+  function leaveHome() {
+    leaving.current = true;
+    window.location.assign(HOME);
+  }
+  async function saveAndLeave() {
+    if (!data || !storeId || busy || active.current) return;
+    setLeaveError("");
+    try {
+      if (await commit(draftsBeforeLeaving(data, storeId, draftEdits), "草稿已保存。")) leaveHome();
+      else setLeaveError("草稿保存失败，仍留在本页。请检查后再试。");
+    } catch (error) {
+      setLeaveError(error instanceof Error ? error.message : "草稿保存失败，仍留在本页。");
+    }
+  }
 
   return (
     <main className={styles.page}>
       <Head><title>Supply List | WAK Staff</title><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" /></Head>
-      <header className={styles.header}><span>WAK STAFF{storeId ? ` · ${storeId}` : ""}</span><h1>Supplier Ordering</h1></header>
-      <p className={styles.notice}>{adapter ? "Shared procurement · Uses your existing WAK access. Invoice links do not add new costs." :
-        "本地演示，未写入正式系统 · Photos, notes and drafts stay in this browser."}</p>
-      <nav className={styles.tabs} aria-label="Supply sections">
-        {["Supply List", "Purchase History", "Stock & Reorder", "Invoices", adapter ? "Cost Reconciliation" : "Cost Preview", "Product Backup", "Full Backup", ...(!adapter ? ["Import"] : [])].map(name =>
-          <button key={name} type="button" aria-current={name === tab ? "page" : undefined} onClick={() => { setTab(name); setStatus(""); }} disabled={busy}>{name}</button>)}
+      <header className={`${styles.header} ${styles.workspaceHeader}`}>
+        <div><span>WAK STAFF{storeId ? ` · ${storeId}` : ""}{!adapter && " · 本地演示"}</span><h1>供应商采购</h1></div>
+        <a className={styles.backHome} href={HOME} onClick={event => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          if (!hasUnsavedDraft && !busy) return;
+          event.preventDefault(); setLeaveError(""); setLeaveOpen(true);
+        }}>← 返回首页</a>
+      </header>
+      <nav className={`${styles.tabs} ${styles.workspaceTabs}`} aria-label="采购导航">
+        {PRIMARY_TABS.map(([name, label]) =>
+          <button key={name} type="button" aria-current={name === tab ? "page" : undefined} onClick={() => selectTab(name)} disabled={busy}>{label}</button>)}
+        <details ref={more} className={styles.moreTabs}>
+          <summary className={extraTabs.some(([name]) => name === tab) ? styles.activeMore : undefined}>更多</summary>
+          <div>{extraTabs.map(([name, label]) =>
+            <button key={name} type="button" aria-current={name === tab ? "page" : undefined} onClick={() => selectTab(name)} disabled={busy}>{label}</button>)}</div>
+        </details>
       </nav>
-      <p role="status" className={styles.status}>{status}</p>
-      {!data ? <p>{readError || (adapter ? "Opening the authorized WAK store…" : "Opening local storage…")}</p> : <>
-        {tab === "Supply List" && <div className={styles.actions}>
-          <button className={styles.primary} type="button" disabled={busy} onClick={() => setAdding(true)}>＋添加商品 / Add product</button>
-        </div>}
+      {status && <p role="status" className={styles.status}>{status}</p>}
+      {leaveOpen && <LocalDialog title={hasUnsavedDraft ? "还有未保存的草稿" : "正在保存采购资料"} closeLabel="取消" closeDisabled={busy} onClose={() => setLeaveOpen(false)}>
+        <p>{hasUnsavedDraft ? "离开前可以保存各供应商的草稿。直接离开只会丢弃还没保存的修改。" : "请等待保存完成。"}</p>
+        {leaveError && <p role="alert" className={styles.error}>{leaveError}{status.startsWith("Save failed.") ? ` ${status}` : ""}</p>}
+        <div className={styles.actions}>
+          {hasUnsavedDraft && <button className={styles.primary} type="button" disabled={busy} onClick={() => void saveAndLeave()}>{busy ? "正在保存…" : "保存后离开"}</button>}
+          <button type="button" disabled={busy} onClick={leaveHome}>{hasUnsavedDraft ? "直接离开" : "返回首页"}</button>
+        </div>
+      </LocalDialog>}
+      {!data ? <p role={readError ? "alert" : "status"}>{readError || "正在打开采购目录…"}</p> : <>
         {adding && <CatalogueProductEditor data={data} store={storeId} supplier={suppliers.includes(supplier) ? supplier : ""}
-          busy={busy} commit={commit} onClose={() => setAdding(false)} onSaved={setSupplier} />}
+          busy={busy} commit={commit} onClose={() => setAdding(false)} onSaved={setSupplier} shared={!!adapter} role={remote?.role} />}
         {!adapter && (oldStores.length > 0 || !!data.archivedDrafts?.length || !!data.archivedPrices?.length || !!data.storeTransfers?.length) &&
           <details className={styles.card} open={oldStores.length > 0 || undefined}>
             <summary>Review local data from older store codes</summary>
@@ -185,21 +244,22 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
             </details>)}
           </>}
         </section>}
-        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && suppliers.length > 0 && <section className={`${styles.card} ${styles.grid}`}>
-          <label>Supplier<select aria-label="Supplier" value={suppliers.includes(supplier) ? supplier : ""} onChange={event => setSupplier(event.target.value)} disabled={busy}>
-            <option value="">Select supplier</option>{suppliers.map(name => <option key={name}>{name}</option>)}
+        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && suppliers.length > 0 && <section className={styles.supplierSelect}>
+          <label>供应商<select aria-label="供应商" value={suppliers.includes(supplier) ? supplier : ""} onChange={event => setSupplier(event.target.value)} disabled={busy}>
+            <option value="">选择供应商</option>{suppliers.map(name => <option key={name}>{name}</option>)}
           </select></label>
         </section>}
         {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && !suppliers.length && <section className={styles.card}>
-          <p>{adapter ? "Add a product or ask the Owner to review a local backup." : "Add a product from Supply List or import the supplier catalogue from Excel."}</p>
-          <button type="button" onClick={() => setTab(adapter ? "Full Backup" : "Import")}>Open import preview</button></section>}
-        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && !!suppliers.length && !suppliers.includes(supplier) && <p>Choose a supplier.</p>}
+          <p>{adapter ? "还没有商品。可以添加商品，或请店主核对备份。" : "还没有商品。可以添加商品，或从 Excel 导入。"}</p>
+          {tab === "Supply List" && <button type="button" disabled={busy} onClick={() => setAdding(true)}>＋添加商品</button>}
+          <button type="button" onClick={() => selectTab(adapter ? "Full Backup" : "Import")}>打开导入预览</button></section>}
+        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && !!suppliers.length && !suppliers.includes(supplier) && <p>请选择供应商。</p>}
         {tab === "Product Backup" && <ProductBackup data={data} busy={busy} commit={commit} />}
         {tab === "Full Backup" && <FullBackup data={data} onImport={adapter && !busy && remote?.role === "OWNER" && data.version === 0 ?
           value => commit(value, "Selected data imported. No costs posted.", true) : undefined} />}
         {tab === "Supply List" && storeId && suppliers.includes(supplier) &&
           <SupplyOrder key={scope} data={data} store={storeId} supplier={supplier} draft={draft} dirty={!!draftEdits[scope]} busy={busy} commit={commit} onStatus={setStatus}
-            shared={!!adapter} readVersion={adapter?.version}
+            shared={!!adapter} readVersion={adapter?.version} role={remote?.role} onAdd={() => setAdding(true)} status={status}
             onEdit={value => setDraftEdits(previous => ({ ...previous, [scope]: value }))}
             onSaved={() => setDraftEdits(previous => { const result = { ...previous }; delete result[scope]; return result; })} />}
         {tab === "Invoices" && storeId && suppliers.includes(supplier) &&

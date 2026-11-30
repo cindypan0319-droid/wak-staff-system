@@ -4,10 +4,10 @@ import { EMPTY_DETAILS, PHOTO_LIMIT, preparePhotos, type Photo, type ProductDeta
 import { LocalDialog, PhotoGallery, PhotoPicker } from "./PhotoGallery";
 import styles from "../../styles/Supply.module.css";
 
-export function ProductDetailsEditor({ product, initial, initialPhotos, busy, onSave, onClose, showPhotosFirst, extraFields, extraDirty, title }: {
+export function ProductDetailsEditor({ product, initial, initialPhotos, busy, onSave, onClose, showPhotosFirst, extraFields, extraDirty, title, shared }: {
   product?: Product; initial?: Details; initialPhotos?: Photo[]; busy: boolean;
   onSave: (details: Details, photos: Photo[]) => Promise<boolean>;
-  onClose: () => void; showPhotosFirst: boolean; extraFields?: ReactNode; extraDirty?: boolean; title?: string;
+  onClose: () => void; showPhotosFirst: boolean; extraFields?: ReactNode; extraDirty?: boolean; title?: string; shared?: boolean;
 }) {
   const [details, setDetails] = useState(initial ?? EMPTY_DETAILS);
   const [photos, setPhotos] = useState(initialPhotos ?? []);
@@ -50,27 +50,28 @@ export function ProductDetailsEditor({ product, initial, initialPhotos, busy, on
     } finally { preparing.current = false; setWorking(false); }
   }
   const textFields = <fieldset disabled={locked} className={styles.grid}>
-    <label>中文别名 / Chinese alias<input maxLength={100} value={details.alias} onChange={e => {
+    <label>中文别名<input maxLength={100} value={details.alias} onChange={e => {
       setDetails({ ...details, alias: e.target.value }); setDirty(true); setAsk(false);
     }} /></label>
-    <label>长期商品备注 / Long-term product note<textarea aria-label="长期商品备注 / Long-term product note" maxLength={2000} rows={4}
+    <label>长期商品备注<textarea aria-label="长期商品备注" maxLength={2000} rows={3}
       placeholder="储存位置、包装特征、购买注意事项或替代品" value={details.note} onChange={e => {
         setDetails({ ...details, note: e.target.value }); setDirty(true); setAsk(false);
       }} /></label>
   </fieldset>;
 
-  return <LocalDialog title={title ?? "商品资料 / Product details"} onClose={close}>
+  return <LocalDialog title={title ?? "商品资料"} onClose={close} closeLabel="关闭" closeDisabled={locked}>
     {product && <p><strong>{product.name}</strong> · {product.code} · {product.pack ?? "Pack unconfirmed"}</p>}
-    <p>照片和长期备注只保存在此浏览器。订单备注可在草稿中另行填写。</p>
-    {extraFields}
+    <p>照片和长期备注保存{shared ? "到当前门店" : "在本浏览器"}。本次订单备注单独填写。</p>
+    {!product && extraFields}
     {!showPhotosFirst && textFields}
-    <h3>商品照片 / Product photos</h3>
-    <p>JPG or PNG · up to 12 MB each · up to 12 photos.</p>
-    <PhotoPicker label="选择商品照片 / Choose product photos" disabled={locked} onFiles={files => void add(files)} />
+    <h3>商品照片</h3>
+    <p>JPG 或 PNG，每张不超过 12 MB，最多 12 张。</p>
+    <PhotoPicker label="选择商品照片" disabled={locked} onFiles={files => void add(files)} />
     <PhotoGallery photos={photos} cover={cover?.id} disabled={locked} onChange={updatePhotos} onCover={id => {
       setDetails({ ...details, coverId: id }); setDirty(true); setAsk(false);
     }} onReplace={(id, file) => void add([file], id)} />
     {showPhotosFirst && textFields}
+    {product && extraFields}
     {error && <p className={styles.error} role="alert">{error}</p>}
     {status && <p role="status">{status}</p>}
     <button type="button" disabled={locked || (!dirty && !extraDirty)} onClick={async () => {
@@ -83,10 +84,10 @@ export function ProductDetailsEditor({ product, initial, initialPhotos, busy, on
         setStatus("");
         setError(problem instanceof Error ? problem.message : "Unable to save product details.");
       }
-    }}>保存商品资料 / Save product details</button>
-    {ask && <div className={styles.actions}><p>Discard unsaved product edits?</p>
-      <button type="button" onClick={onClose}>Discard product edits</button>
-      <button type="button" onClick={() => setAsk(false)}>Keep editing</button>
+    }} className={styles.primary}>保存商品</button>
+    {ask && <div className={styles.actions}><p>放弃尚未保存的商品修改？</p>
+      <button type="button" onClick={onClose}>放弃修改</button>
+      <button type="button" onClick={() => setAsk(false)}>继续编辑</button>
     </div>}
   </LocalDialog>;
 }
