@@ -1,0 +1,111 @@
+import type { Data, Invoice } from "./model";
+import type { Photo } from "./photos";
+
+type WirePhoto = Omit<Photo, "image" | "thumb"> & { image: string; thumb: string };
+export type WorkspaceWire = Omit<Data, "invoices" | "invoicePhotos" | "productPhotos"> & {
+  invoices: (Omit<Invoice, "file"> & { file?: string })[];
+  invoicePhotos?: Record<string, WirePhoto[]>;
+  productPhotos?: Record<string, WirePhoto[]>;
+};
+export type Asset = { id: string; name: string; type: string; size: number };
+export type WorkspaceManifest = { state: WorkspaceWire; assets: Asset[] };
+export const MAX_ASSETS = 600;
+export const MAX_ASSET_BYTES = 12 * 1024 * 1024;
+export const FILE_PART_BYTES = 2 * 1024 * 1024;
+export const MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+export const assetTypes = ["image/png", "image/jpeg", "application/pdf"];
+export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+export const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
+export const shortText = (value: unknown, limit = 2000): value is string => typeof value === "string" && value.length <= limit;
+
+export async function packWorkspace(data: Data, put: (blob: Blob, name: string) => Promise<Asset>): Promise<WorkspaceManifest> {
+  const assets = new Map<string, Asset>();
+  const append = async (blob: Blob, name: string) => {
+    const asset = await put(blob, name);
+    assets.set(asset.id, asset);
+    return asset.id;
+  };
+  async function photos(index: Data["productPhotos"]) {
+    const result: Record<string, WirePhoto[]> = Object.create(null);
+    for (const [key, rows] of Object.entries(index ?? {})) {
+      result[key] = [];
+      for (const { image, thumb, ...metadata } of rows) {
+        result[key].push({ ...metadata, image: await append(image, metadata.name), thumb: await append(thumb, metadata.name) });
+      }
+    }
+    return result;
+  }
+  const { invoices, invoicePhotos, productPhotos, ...rest } = data;
+  const rows: WorkspaceWire["invoices"] = [];
+  for (const { file, ...invoice } of invoices) rows.push({ ...invoice, file: file ? await append(file, file.name) : undefined });
+  return { state: { ...rest, invoices: rows, invoicePhotos: await photos(invoicePhotos), productPhotos: await photos(productPhotos) }, assets: [...assets.values()] };
+}
+
+export function assertWorkspaceManifest(value: unknown): asserts value is WorkspaceManifest {
+  if (!object(value) || !object(value.state) || !Array.isArray(value.assets) || value.assets.length > MAX_ASSETS) throw new Error("Invalid procurement backup manifest.");
+  const { state, assets } = value;
+  const registry = new Map<string, Asset>();
+  let total = 0;
+  for (const asset of assets) {
+    if (!object(asset) || !shortText(asset.id, 36) || !uuidPattern.test(asset.id) || registry.has(asset.id) ||
+      !shortText(asset.name, 240) || !shortText(asset.type, 40) || !assetTypes.includes(asset.type) ||
+      typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > MAX_ASSET_BYTES) {
+      throw new Error("Invalid file metadata in procurement data.");
+    }
+    total += asset.size;
+    registry.set(asset.id, { id: asset.id, name: asset.name, type: asset.type, size: asset.size });
+  }
+  if (total > MAX_TOTAL_BYTES) throw new Error("Too much file data for this test workspace (256 MB maximum).");
+  const used = new Set();
+  const checkAsset = (id: unknown, imageOnly: boolean) => {
+    const asset = typeof id === "string" ? registry.get(id) : undefined;
+    if (!asset || (imageOnly && !asset.type.startsWith("image/"))) throw new Error("A procurement attachment is missing or has an invalid format.");
+    used.add(id);
+  };
+  if (!Number.isSafeInteger(state.version) || Number(state.version) < 0 || !object(state.catalog) ||
+      !Array.isArray(state.catalog.products) || !Array.isArray(state.catalog.sheets) ||
+      !["draft", "methods", "prices", "aliases"].every(key => object(state[key])) ||
+      !["orders", "invoices", "history", "legacy"].every(key => Array.isArray(state[key]) && state[key].length <= 5000)) {
+    throw new Error("Required procurement data is missing.");
+  }
+  if (!Array.isArray(state.invoices)) throw new Error("Invalid invoice list.");
+  for (const invoice of state.invoices) {
+    if (!object(invoice) || !shortText(invoice.id, 200) || !Array.isArray(invoice.lines) || !Array.isArray(invoice.audit)) throw new Error("Invalid invoice entry.");
+    if (invoice.file !== undefined) checkAsset(invoice.file, false);
+  }
+  for (const index of [state.invoicePhotos, state.productPhotos]) {
+    if (index === undefined) continue;
+    if (!object(index)) throw new Error("Invalid image index.");
+    for (const photos of Object.values(index)) {
+      if (!Array.isArray(photos) || photos.length > 12) throw new Error("Invalid image group.");
+      for (const photo of photos) {
+        if (!object(photo) || !shortText(photo.id, 200) || !shortText(photo.name, 240) || !shortText(photo.digest, 100) ||
+          ![0, 90, 180, 270].includes(Number(photo.rotation))) throw new Error("Invalid image entry.");
+        checkAsset(photo.image, true);
+        checkAsset(photo.thumb, true);
+      }
+    }
+  }
+  if (registry.size !== used.size) throw new Error("The file manifest contains unreferenced files.");
+}
+
+export async function unpackWorkspace(manifest: WorkspaceManifest, read: (asset: Asset) => Promise<Blob>, remember?: (asset: Asset, blob: Blob) => void): Promise<Data> {
+  assertWorkspaceManifest(manifest);
+  const files = new Map<string, Blob>();
+  const queue = manifest.assets.map(asset => asset);
+  await Promise.all(Array.from({ length: Math.min(queue.length, 4) }, async () => {
+    for (let asset = queue.shift(); asset; asset = queue.shift()) files.set(asset.id, await read(asset));
+  }));
+  const get = (id: string) => files.get(id)!;
+  const original = (id: string) => {
+    const asset = manifest.assets.find(asset => asset.id === id)!;
+    const file = new File([get(id)], asset.name, { type: asset.type });
+    remember?.(asset, file);
+    return file;
+  };
+  const photos = (index: WorkspaceWire["invoicePhotos"]) => Object.fromEntries(Object.entries(index ?? {}).map(([id, rows]) =>
+    [id, rows.map(row => ({ ...row, image: get(row.image), thumb: get(row.thumb) }))]));
+  const { state } = manifest;
+  return { ...state, invoices: state.invoices.map(({ file, ...invoice }) => ({ ...invoice, file: file ? original(file) : undefined })),
+    productPhotos: photos(state.productPhotos), invoicePhotos: photos(state.invoicePhotos) };
+}
