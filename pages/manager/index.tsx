@@ -6,6 +6,8 @@ export default function ManagerHome() {
       <h1>Manager Dashboard</h1>
 
       <div style={{ marginTop: 20 }}>
+        {process.env.NEXT_PUBLIC_WAK_SUPPLY_NAV === "1" &&
+          <Link href="/manager/supply-list" style={{ display: "block", marginBottom: 10 }}>Supplier Ordering</Link>}
         <Link href="/manager/roster">
           <button style={{ display: "block", marginBottom: 10 }}>
             Manage Roster

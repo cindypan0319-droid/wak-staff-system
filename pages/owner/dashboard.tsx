@@ -910,6 +910,8 @@ export default function OwnerDashboard() {
               </SummaryBox>
 
               <div style={{ marginTop: 14, display: "flex", gap: 10, flexWrap: "wrap" }}>
+                {process.env.NEXT_PUBLIC_WAK_SUPPLY_NAV === "1" &&
+                  actionButton("Supplier Ordering →", () => router.push("/manager/supply-list"))}
                 {actionButton("View Invoices Table →", () =>
                   router.push(`/owner/invoices?start=${startDate}&end=${endDate}`), { primary: true })}
                 {actionButton("View Profit Table →", () =>

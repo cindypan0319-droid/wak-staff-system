@@ -4,6 +4,10 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
+    "supply:preview": "node scripts/supply-preview.mjs",
+    "supply:test": "node --experimental-strip-types --test scripts/supply.test.mjs",
+    "supply:smoke": "node scripts/supply-smoke.mjs",
+    "supply:media-smoke": "node scripts/supply-media-smoke.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint"
@@ -12,6 +16,7 @@
     "@supabase/supabase-js": "^2.97.0",
     "exceljs": "^4.4.0",
     "next": "16.1.6",
+    "pdfjs-dist": "^6.5.438",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "recharts": "^3.7.0"
@@ -22,6 +27,7 @@
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
+    "playwright": "^1.65.1",
     "typescript": "^5"
   }
 }

@@ -6,6 +6,13 @@ import Head from "next/head";
 import AutoLogout from "../components/AutoLogout";
 
 export default function App({ Component, pageProps }: AppProps) {
+  if (process.env.NODE_ENV === "development" && pageProps.supplierLocalDemo === true) {
+    return <Component {...pageProps} />;
+  }
+  return <AuthenticatedApp Component={Component} pageProps={pageProps} />;
+}
+
+function AuthenticatedApp({ Component, pageProps }: Pick<AppProps, "Component" | "pageProps">) {
   const [checking, setChecking] = useState(true);
 
   useEffect(() => {
