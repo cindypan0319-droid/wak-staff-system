@@ -1,4 +1,5 @@
 import type { Data, Invoice } from "./model";
+import { validCategoryId } from "./categories.ts";
 import type { Photo } from "./photos";
 
 type WirePhoto = Omit<Photo, "image" | "thumb"> & { image: string; thumb: string };
@@ -69,6 +70,22 @@ export function assertWorkspaceManifest(value: unknown): asserts value is Worksp
     throw new Error("Required procurement data is missing.");
   }
   if (!Array.isArray(state.invoices)) throw new Error("Invalid invoice list.");
+  if (state.productCategories !== undefined) {
+    const ids = new Set<string>();
+    if (!Array.isArray(state.productCategories) || state.productCategories.length > 300 ||
+      !state.productCategories.every(row => {
+        if (!object(row) || !validCategoryId(row.id) || row.id === "uncategorized" || ids.has(row.id) ||
+          !shortText(row.name, 70) || !row.name.trim() || !shortText(row.label, 70) || !row.label.trim() ||
+          !Number.isSafeInteger(row.position) || Number(row.position) < 0 || Number(row.position) > 10000 ||
+          (row.archived !== undefined && typeof row.archived !== "boolean")) return false;
+        ids.add(row.id);
+        return true;
+      })) throw new Error("Invalid product categories.");
+  }
+  if (state.productPreferences !== undefined && (!object(state.productPreferences) ||
+    !Object.values(state.productPreferences).every(row => object(row) &&
+      (row.category === undefined || validCategoryId(row.category)) &&
+      (row.favorite === undefined || typeof row.favorite === "boolean")))) throw new Error("Invalid product preferences.");
   if (state.referencePriceHistory !== undefined && (!Array.isArray(state.referencePriceHistory) || state.referencePriceHistory.length > 5000))
     throw new Error("Invalid reference price history.");
   for (const draft of Object.values(state.draft as Record<string, unknown>)) {

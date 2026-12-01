@@ -5,8 +5,9 @@ export const draftItem = (page, sku) => page.locator(`article[data-draft-code=${
 const tabNames = {
   Import: "导入 Excel", "Supply List": "采购清单", "Purchase History": "采购记录", Invoices: "发票",
   "Stock & Reorder": "库存与补货", "Cost Preview": "成本预览", "Product Backup": "商品备份", "Full Backup": "完整备份",
+  "Catalogue Products": "商品管理", "Catalogue Categories": "管理分类",
 };
-const moreTabs = new Set(["Import", "Stock & Reorder", "Cost Preview", "Product Backup", "Full Backup"]);
+const moreTabs = new Set(["Import", "Stock & Reorder", "Cost Preview", "Product Backup", "Full Backup", "Catalogue Products", "Catalogue Categories"]);
 const actionNames = {
   "Save draft": "保存草稿", "Copy list": "复制清单", "Mark as ordered": "已发送，标记下单",
   "生成订购邮件 / Generate order email": "生成订购邮件", "Regenerate order email": "重新生成邮件",
@@ -55,7 +56,7 @@ const labels = {
   "Order number (optional)": "订单号（可选）", "Order email subject": "邮件主题", "Order email body": "邮件正文", "Order email recipient": "收件人",
   "中文别名 / Chinese alias": "中文别名", "长期商品备注 / Long-term product note": "长期商品备注", "选择商品照片 / Choose product photos files": "选择商品照片 files",
   "Product name": "原商品名称", "Product SKU (optional)": "商品编码（可选）", "Pack / specification": "规格",
-  "Product catalogue category": "分类", "Quantity increment": "购买数量步长",
+  "Product catalogue category": "分类", "Quantity increment": "每次加减数量",
   "Reference currency": "币种", "Reference GST basis": "GST 口径", "Reference price": "参考单价",
 };
 export function field(page, name) {

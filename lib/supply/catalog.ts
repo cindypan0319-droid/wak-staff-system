@@ -1,4 +1,5 @@
 import type { Workbook, Cell } from "exceljs";
+import { defaultPurchaseStep, recognizedPurchaseUnit } from "./purchase-quantity.ts";
 
 export type Price = { amount: string; basis: "net" | "gross" | "unknown"; currency: string | null; effective: string | null };
 export type Product = {
@@ -7,6 +8,7 @@ export type Product = {
   origin?: "manual";
   inactive?: boolean;
   editedLocally?: boolean;
+  stepExplicit?: boolean;
   referenceTerms?: Pick<Price, "currency" | "basis">;
   pack: string | null; step: string; price: Price | null; base: string | null;
   revision: string | null; gst: string | null; source: number[]; issues: string[];
@@ -24,7 +26,6 @@ const layouts: Record<string, Layout> = {
 };
 
 export const normal = (value: string) => value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
-const knownUnits = new Set(["BAG", "TUB", "CAN", "CTN", "BKT", "PACK", "BTL", "DRUM", "SQ.TIN", "JAR", "PKT", "ROLL", "CONT", "REAM", "EA", "KG"]);
 
 function cellValue(cell: Cell): string {
   if (!cell.formula) return cell.text.trim();
@@ -59,7 +60,7 @@ export function readCatalog(workbook: Workbook): Catalog {
       const unit = get(layout.unit) || null;
       const pack = get(layout.pack) || null;
       const issues = [];
-      if (!unit || !knownUnits.has(unit.toUpperCase())) issues.push("Purchase unit needs confirmation");
+      if (!recognizedPurchaseUnit(unit)) issues.push("Purchase unit needs confirmation");
       if (!pack) issues.push("Pack size not stated separately");
       if (!valid) issues.push("Price missing or invalid");
       if (valid && Number(amount) === 0) issues.push("Source price is zero");
@@ -72,7 +73,7 @@ export function readCatalog(workbook: Workbook): Catalog {
       const sourceValues = JSON.stringify([id, base, revision, gst]);
       const duplicate = bySourceValues.get(sourceValues);
       if (duplicate) { duplicate.source.push(row.number); return; }
-      const product: Product = { id: products.some(p => p.id === id) ? sourceValues : id, supplier: sheet.name, code, name, unit, pack, step: unit?.toUpperCase() === "KG" ? "0.001" : unit && knownUnits.has(unit.toUpperCase()) ? "1" : "0.001",
+      const product: Product = { id: products.some(p => p.id === id) ? sourceValues : id, supplier: sheet.name, code, name, unit, pack, step: defaultPurchaseStep(unit),
         price: valid ? { amount, basis: layout.net ? "net" : "unknown", currency: null, effective: null } : null, base, revision, gst, source: [row.number], issues };
       bySourceValues.set(sourceValues, product);
       products.push(product);

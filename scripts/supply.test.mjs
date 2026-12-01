@@ -24,7 +24,7 @@ const { Workbook } = exceljs;
 
 const manualInput = {
   id: "1a6fac0c-8dd2-4d60-abfe-3dcadaeb6bca", supplier: "Demo supplier", code: "MAN-01", name: "Teriyaki sauce",
-  pack: "750 mL", unit: "BTL", step: "0.5", amount: "", currency: "AUD", basis: "net", effective: "", inactive: false,
+  pack: "750 mL", unit: "BTL", step: "1", amount: "", currency: "AUD", basis: "net", effective: "", inactive: false,
 };
 
 test("legacy supplier summary preserves two-day midnight, blank lead, quantity and dormant AUD/GST terms", () => {
@@ -78,7 +78,7 @@ test("save before leaving keeps existing drafts, saves all edited suppliers, and
   const fishScope = key(store, fish.supplier), otherScope = key(store, other.supplier);
   const existingScope = key(store, "Other saved supplier");
   data.draft[existingScope] = { ...emptyDraft(), note: "Keep this" };
-  const first = { ...emptyDraft(), lines: { [fish.id]: { qty: "1.5", note: "Keep note" } }, requestedDelivery: "2026-12-03" };
+  const first = { ...emptyDraft(), lines: { [fish.id]: { qty: "2", note: "Keep note" } }, requestedDelivery: "2026-12-03" };
   const second = { ...emptyDraft(), lines: { [other.id]: { qty: "4", note: "" } } };
   const now = new Date("2026-12-01T01:00:00Z");
   const merged = draftsBeforeLeaving(data, store, { [fishScope]: first, [otherScope]: second }, now);
@@ -192,7 +192,7 @@ test("manual catalogue validates prices, rate terms and supplier-scoped duplicat
 test("manual ID and user fields survive Excel import and deactivation preserves history", () => {
   const state = emptyData();
   const manual = validateManualProduct({ ...manualInput, amount: "5.55" });
-  const draft = { ...emptyDraft(), lines: { [manual.id]: { qty: "1.5", note: "Order-only note" } } };
+  const draft = { ...emptyDraft(), lines: { [manual.id]: { qty: "2", note: "Order-only note" } } };
   state.catalog = mergeCatalog({ products: [manual], sheets: [] }, { products: [
     { ...manual, id: "excel", origin: undefined, name: "Imported conflicting SKU" },
     { ...manual, id: "additional", code: "NEW", origin: undefined },
@@ -509,11 +509,13 @@ test("category rules use the product rather than a shared ingredient or containe
     ["TASTY SPICES CHICKEN SALT 10kg", "seasonings"],
     ["PACIFIC WEST BEER BATTER FISH 30x180gm", "seafood"],
     ["Vietnamese fish sauce 750ml", "sauces"],
-    ["Shamrock 100ml Sauce Cup w/lid", "supplies"],
-    ["5oz Grease Resistant Chip Bag", "supplies"],
+    ["Shamrock 100ml Sauce Cup w/lid", "packaging"],
+    ["5oz Grease Resistant Chip Bag", "packaging"],
     ["600ML X 12 PET GAT BERRY NO SUGAR", "drinks"],
     ["600ML X 24 PET SCH TRAD BROWN CREAM SODA", "drinks"],
-    ["OPACK Foam Burger Clam TG200", "supplies"],
+    ["OPACK Foam Burger Clam TG200", "packaging"],
+    ["Bleach satchel with gloves", "cleaning"],
+    ["Oven grill cleaner", "cleaning"],
     ["Harvest Choice 13 mm (3x5kg)", "potatoes"],
     ["200 X G650", "uncategorized"],
   ];

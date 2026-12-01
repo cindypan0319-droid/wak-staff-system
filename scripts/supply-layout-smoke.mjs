@@ -7,7 +7,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
 import exceljs from "exceljs";
-import { openDetails } from "./supply-test-ui.mjs";
+import { draftItem, go, openDetails, product } from "./supply-test-ui.mjs";
 
 const app = "http://127.0.0.1:4262";
 const backend = "http://127.0.0.1:4263";
@@ -31,6 +31,8 @@ const products = [
   ["cartons", "W-200", "Takeaway Cartons", "250 pack", "CTN", "32.00", "Example Packaging"],
 ].map(([id, code, name, pack, unit, price, supplier = "Example Foods"]) => ({ id, code, name, pack, unit, supplier, step: "1",
   price: price ? { amount: price, currency: "AUD", basis: "net", effective: null } : null, source: [], issues: [] }));
+products.push({ id: "fizzy", code: "D-CS", name: "COLA 24 x 600 mL", pack: "24 x 600 mL", unit: "CS", supplier: "Example Drinks",
+  step: "0.001", price: { amount: "26.15", currency: "AUD", basis: "net", effective: null }, source: [], issues: [] });
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=", "base64");
 const photoId = "10000000-0000-4000-8000-000000000001";
 const foods = JSON.stringify([store, "Example Foods"]);
@@ -427,6 +429,68 @@ try {
   await summary.getByText(/Takeaway Cartons · CTN（箱）/).waitFor();
   assert.equal(await summary.getByText(/Food Wrap/).count(), 0);
   console.log("PASS supplier form: legacy date and GST interpretation, conditional fields, Chinese inline validation, precise email trimming, mobile changes and reload.");
+
+  const drinksScope = JSON.stringify([store, "Example Drinks"]);
+  const template = { note: "", orderNumber: "", lines: { fizzy: { qty: "0.002", note: "Legacy quantity" } } };
+  manifest.state.draft[drinksScope] = template;
+  const controls = await pageFor("OWNER", false);
+  await supplier(controls).selectOption("Example Drinks");
+  const row = product(controls, "D-CS"), input = row.getByRole("textbox", { name: /^数量：/ });
+  assert.equal(await input.inputValue(), "0.002");
+  await row.getByText(/不会自动取整/).waitFor();
+  assert.equal(await row.getByRole("button", { name: /^增加数量：/ }).isEnabled(), false);
+  assert.equal(await button(controls, "生成订购邮件").isEnabled(), false);
+  await input.fill("0");
+  await row.getByRole("button", { name: /^增加数量：/ }).click();
+  assert.equal(await input.inputValue(), "1");
+  await row.getByRole("button", { name: /^增加数量：/ }).click();
+  await draftItem(controls, "D-CS").getByText("AUD 52.30", { exact: true }).waitFor();
+  await button(controls, "保存草稿").click();
+  await controls.getByText("草稿已保存。", { exact: true }).waitFor();
+  await controls.reload();
+  await supplier(controls).selectOption("Example Drinks");
+  assert.equal(await input.inputValue(), "2");
+  await button(controls, "生成订购邮件").click();
+  await controls.getByLabel("邮件正文", { exact: true }).waitFor();
+  assert.match(await controls.getByLabel("邮件正文", { exact: true }).inputValue(), /2 CS.*COLA 24 x 600 mL|COLA 24 x 600 mL.*2 CS/);
+  await row.getByLabel(/^商品操作：/).click();
+  await button(row, "编辑商品").click();
+  await button(controls, "停用商品").click();
+  await button(controls, "保存商品").click();
+  await draftItem(controls, "D-CS").getByText(/商品已停用，数量保留/).waitFor();
+  assert.equal(await row.count(), 0);
+  assert.equal(manifest.state.draft[drinksScope].lines.fizzy.qty, "2");
+  await go(controls, "Catalogue Products");
+  await button(controls, "重新启用").click();
+  await controls.getByText("商品已重新启用。", { exact: true }).waitFor();
+  await go(controls, "Catalogue Categories");
+  await button(controls, "＋ 新增分类").click();
+  await controls.getByLabel("分类原名", { exact: true }).fill("Shared cupboard");
+  await controls.getByLabel("中文显示名（可选）", { exact: true }).fill("共享储物柜");
+  await button(controls, "保存分类").click();
+  await controls.getByText("分类已保存。", { exact: true }).waitFor();
+  const dir = manifest.state.productCategories.find(category => category.name === "Shared cupboard").id;
+  await controls.getByLabel("选择商品：COLA 24 x 600 mL", { exact: true }).check();
+  await controls.getByLabel("选择商品：Food Wrap", { exact: true }).check();
+  await controls.getByLabel("批量目标分类", { exact: true }).selectOption(dir);
+  await button(controls, "移动已选 · 2 项").click();
+  await controls.getByText("已移动 2 项商品。", { exact: true }).waitFor();
+  const second = await pageFor("OWNER", false, 390, 860);
+  await supplier(second).selectOption("Example Drinks");
+  await second.getByLabel("按分类筛选").getByRole("option", { name: "共享储物柜", exact: true }).waitFor({ state: "attached" });
+  assert.equal(manifest.state.productPreferences.fizzy.category, dir);
+  assert.equal(manifest.state.productPreferences.wrap.category, dir);
+  await go(second, "Catalogue Categories");
+  const manageRow = second.getByText("共享储物柜", { exact: true }).first().locator("..");
+  await button(manageRow, "归档").click();
+  assert.equal(await button(second, "确认归档").isEnabled(), false);
+  await second.getByLabel("归档迁移到").selectOption("uncategorized");
+  await button(second, "确认归档").click();
+  await second.getByText("分类已归档。", { exact: true }).waitFor();
+  assert.equal(manifest.state.productPreferences.fizzy.category, "uncategorized");
+  assert.equal(manifest.state.productPreferences.wrap.category, "uncategorized");
+  assert.ok(await second.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  console.log("PASS catalog controls: legacy case increments, stored draft warning, pricing and email, inactive/re-enable, cross-device custom categories and archive.");
   assert.deepEqual(pageErrors, []);
   console.log("PASS mobile, timezone calendar, no-cost sample, unpriced draft autosave, stale-device protection, manual + XLSX price review, confirmed-only English, and role/file checks.");
 } finally {

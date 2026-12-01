@@ -1,6 +1,7 @@
 import type { Data } from "./model";
 import type { Price, Product } from "./catalog";
-import { categoryOrder, type ProductCategory } from "./categories.ts";
+import { validCategoryId, type ProductCategory } from "./categories.ts";
+import { stepForProduct } from "./purchase-quantity.ts";
 import { findProductDuplicate, validateManualProduct } from "./manual-products.ts";
 import { canonical, key } from "./model.ts";
 import { EMPTY_DETAILS, IMAGE_LIMIT, PHOTO_LIMIT, preparePhoto, type Photo, type ProductDetails, type Rotation } from "./photos.ts";
@@ -12,13 +13,13 @@ const SIGNATURE = new TextEncoder().encode("WAK-PRODUCTS-1\n");
 
 type PhotoEntry = Pick<Photo, "id" | "name" | "digest" | "rotation"> & { type: string; size: number };
 type ManualEntry = { unit: string; pack: string | null; step: string; price: Price | null; inactive: boolean;
-  referenceTerms?: Product["referenceTerms"]; category?: ProductCategory };
+  referenceTerms?: Product["referenceTerms"]; category?: ProductCategory; stepExplicit?: boolean };
 type RecordEntry = { id: string; supplier: string; name: string; code: string; details: ProductDetails; photos: PhotoEntry[]; manual?: ManualEntry };
 type BackupRow = RecordEntry & { files: Blob[] };
 
 function definition(product: Product, category?: ProductCategory): ManualEntry {
   return { unit: product.unit ?? "", pack: product.pack, step: product.step, price: product.price,
-    inactive: !!product.inactive, referenceTerms: product.referenceTerms, category };
+    inactive: !!product.inactive, referenceTerms: product.referenceTerms, category, stepExplicit: product.stepExplicit };
 }
 
 export function createProductBackup(data: Data) {
@@ -48,7 +49,7 @@ const validRotation = (value: unknown): value is Rotation => value === 0 || valu
 
 function fromManual(row: Pick<RecordEntry, "id" | "supplier" | "name" | "code">, manual: ManualEntry, supplier = row.supplier): Product {
   return validateManualProduct({
-    ...row, supplier, unit: manual.unit, pack: manual.pack ?? "", step: manual.step,
+    ...row, supplier, unit: manual.unit, pack: manual.pack ?? "", step: stepForProduct(manual), stepExplicit: manual.stepExplicit,
     amount: manual.price?.amount ?? "", currency: manual.price?.currency ?? manual.referenceTerms?.currency ?? "",
     basis: manual.price?.basis ?? manual.referenceTerms?.basis ?? "unknown",
     effective: manual.price?.effective ?? "", inactive: manual.inactive,
@@ -60,7 +61,7 @@ function parseManual(row: Pick<RecordEntry, "id" | "supplier" | "name" | "code">
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(row.id) || !isObject(value) ||
       !isString(value.unit, 40) || (value.pack !== null && !isString(value.pack, 160)) ||
       !isString(value.step, 15) || typeof value.inactive !== "boolean") throw new Error("Invalid manual product definition in the backup.");
-  const category = categoryOrder.find(category => category === value.category);
+  const category = validCategoryId(value.category) ? value.category : undefined;
   if (value.category !== undefined && !category) throw new Error("Invalid manual product category in the backup.");
   let price: Price | null = null;
   if (value.price !== null) {
@@ -77,7 +78,8 @@ function parseManual(row: Pick<RecordEntry, "id" | "supplier" | "name" | "code">
       (terms.basis !== "gross" && terms.basis !== "net" && terms.basis !== "unknown")) throw new Error("Invalid currency or GST basis in the backup.");
     referenceTerms = { currency: terms.currency, basis: terms.basis };
   }
-  return definition(fromManual(row, { unit: value.unit, pack: value.pack, step: value.step, inactive: value.inactive, category, price, referenceTerms }), category);
+  return definition(fromManual(row, { unit: value.unit, pack: value.pack, step: value.step, inactive: value.inactive,
+    stepExplicit: value.stepExplicit === true, category, price, referenceTerms }), category);
 }
 
 export async function readProductBackup(file: Blob): Promise<BackupRow[]> {
@@ -177,8 +179,8 @@ export async function restoreProductBackup(data: Data, rows: BackupRow[], replac
       const supplier = products.find(product => canonical(product.supplier) === canonical(row.supplier))?.supplier ?? row.supplier;
       const product = fromManual(row, row.manual, supplier);
       if (index < 0) products.push(product);
-      else products[index] = product;
-      productPreferences[row.id] = { ...productPreferences[row.id], category: row.manual.category };
+      if (!productPreferences[row.id]?.category && row.manual.category)
+        productPreferences[row.id] = { ...productPreferences[row.id], category: row.manual.category };
     }
     restored++;
   }

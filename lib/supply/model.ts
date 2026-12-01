@@ -1,7 +1,8 @@
 import type { Catalog, Price, Product } from "./catalog";
 import type { SupplierProfile } from "./delivery";
 import type { StockCount, Receipt, StockAdjustment, ReorderSettings } from "./stock";
-import { effectiveCategory, type ProductCategory, type ProductPreference } from "./categories.ts";
+import { categoryLabel, effectiveCategory, type ProductCategory, type ProductCategoryDefinition, type ProductPreference } from "./categories.ts";
+import { stepForProduct } from "./purchase-quantity.ts";
 import type { PhotoIndex, ProductDetails } from "./photos";
 import { invoiceOrderReviewError } from "./invoice-orders.ts";
 
@@ -9,7 +10,7 @@ export type Draft = { note: string; orderNumber: string; requestedDelivery?: str
   specialRequest?: { chinese: string; english: string; confirmedEnglish?: string; confirmedChinese?: string; position?: "items" | "end" };
   orderEmail?: { key: string; value: import("./order-email").OrderEmailSnapshot } };
 export type Order = { id: string; store: string; supplier: string; at: string; number: string; note: string;
-  lines: (ReturnType<typeof selectedLines>[number] & { categoryAtOrder?: ProductCategory })[];
+  lines: (ReturnType<typeof selectedLines>[number] & { categoryAtOrder?: ProductCategory; categoryLabelAtOrder?: string })[];
   requestedDelivery?: string; supplierRules?: SupplierProfile;
   expectedDelivery?: string; cancelledAt?: string;
   email?: import("./order-email").OrderEmailSnapshot;
@@ -49,6 +50,7 @@ export type Data = {
   adjustments?: StockAdjustment[];
   reorder?: Record<string, ReorderSettings>;
   productPreferences?: Record<string, ProductPreference>;
+  productCategories?: ProductCategoryDefinition[];
   productDetails?: Record<string, ProductDetails>;
   productPhotos?: PhotoIndex;
   invoicePhotos?: PhotoIndex;
@@ -102,7 +104,7 @@ export function mergeCatalog(previous: Catalog, incoming: Catalog): Catalog {
     if (products.has(product.id)) continue;
     const existing = existingSku.get(skuKey(product));
     // A supplier SKU already entered by hand takes precedence over an incoming Excel row.
-    if (existing?.some(item => item.origin === "manual")) continue;
+    if (existing?.some(item => item.origin === "manual" || item.inactive)) continue;
     const before = existing?.length === 1 && incomingSku.get(skuKey(product))?.length === 1 ? existing[0] : undefined;
     if (before && sourcePackKey(before) === sourcePackKey(product)) {
       // A uniquely identified supplier SKU with unchanged specification may change its source label.
@@ -131,7 +133,7 @@ export function selectedLines(data: Data, store: string, supplier: string, draft
   return data.catalog.products.filter(p => p.supplier === supplier).flatMap(p => {
     const selection = draft.lines[p.id];
     return selection && selection.qty && decimal(selection.qty, 3) !== 0n
-      ? [{ ...p, price: priceFor(data, store, p), qty: selection.qty, note: selection.note }] : [];
+      ? [{ ...p, step: stepForProduct(p), price: priceFor(data, store, p), qty: selection.qty, note: selection.note }] : [];
   });
 }
 export function estimate(lines: ReturnType<typeof selectedLines>) {
@@ -160,7 +162,10 @@ export function snapshot(data: Data, store: string, supplier: string, draft: Dra
   if (draft.requestedDelivery && !validDate(draft.requestedDelivery)) throw new Error("Enter a valid requested delivery date.");
   const rules = data.methods[key(supplier)];
   return { id, at, store, supplier, number: draft.orderNumber, note: draft.note,
-    lines: lines.map(line => ({ ...line, categoryAtOrder: effectiveCategory(line, data.productPreferences?.[line.id]) })),
+    lines: lines.map(line => {
+      const categoryAtOrder = effectiveCategory(line, data.productPreferences?.[line.id], data.productCategories);
+      return { ...line, categoryAtOrder, categoryLabelAtOrder: categoryLabel(categoryAtOrder, data.productCategories) };
+    }),
     requestedDelivery: draft.requestedDelivery || undefined, supplierRules: rules ? structuredClone(rules) : undefined };
 }
 export function matchProduct(data: Data, supplier: string, line: InvoiceLine) {

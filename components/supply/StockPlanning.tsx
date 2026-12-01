@@ -3,6 +3,7 @@ import { addDays, melbourneDay, profileSummary } from "../../lib/supply/delivery
 import { decimal, key, priceFor, validDate, type Data, type Draft, type Order } from "../../lib/supply/model";
 import { outstanding, purchaseHistory, recordReceipt, stockItem, stockKey, stockQty, stockRecords, suggestOrder, uniqueOrders, type ReorderSettings, type StockAdjustment } from "../../lib/supply/stock";
 import type { Product } from "../../lib/supply/catalog";
+import { stepForProduct } from "../../lib/supply/purchase-quantity";
 import type { Commit } from "./SupplyOrder";
 import styles from "../../styles/Supply.module.css";
 
@@ -76,7 +77,7 @@ export function PurchaseHistory({ data, store, supplier, busy, commit, onStatus 
             <p>{record.email.recipient}</p><p>{record.email.subject}</p><p className={styles.source}>{record.email.body}</p>
           </details>}
           {record.note && <p>{record.note}</p>}
-          {record.lines.map(line => <p key={line.id}>{line.qty} {line.unit} · {line.name} · {line.pack ?? "规格待确认"} · {line.price?.amount ?? "价格待确认"}{line.price?.currency ? ` ${line.price.currency}` : ""}{line.note && ` · ${line.note}`}{line.categoryAtOrder && ` · ${line.categoryAtOrder}`}</p>)}
+          {record.lines.map(line => <p key={line.id}>{line.qty} {line.unit} · {line.name} · {line.pack ?? "规格待确认"} · {line.price?.amount ?? "价格待确认"}{line.price?.currency ? ` ${line.price.currency}` : ""}{line.note && ` · ${line.note}`}{(line.categoryLabelAtOrder || line.categoryAtOrder) && ` · ${line.categoryLabelAtOrder || line.categoryAtOrder}`}</p>)}
         </details>)}
       </details>
     </section>
@@ -86,13 +87,15 @@ export function PurchaseHistory({ data, store, supplier, busy, commit, onStatus 
 export function StockPlanning({ data, store, supplier, busy, commit, onStatus, draft, onApply }: Props & {
   draft: Draft; onApply: (productId: string, qty: string) => void;
 }) {
-  const products = data.catalog.products.filter(p => p.supplier === supplier);
   const [productId, setProductId] = useState("");
+  const [includeInactive, setIncludeInactive] = useState(false);
+  const products = data.catalog.products.filter(p => p.supplier === supplier && (!p.inactive || includeInactive));
   const product = products.find(p => p.id === productId);
   return <>
     <section className={styles.card}><h2>Stock &amp; Reorder</h2>
-      <label>Stock product<select aria-label="Stock product" value={productId} onChange={e => setProductId(e.target.value)}>
-        <option value="">Choose a product</option>{products.map(p => <option key={p.id} value={p.id}>{p.name} · {p.unit ?? "?"} · {p.pack ?? "?"}</option>)}
+      <label className={styles.check}><input type="checkbox" checked={includeInactive} onChange={e => setIncludeInactive(e.target.checked)} />也查看已停用商品的库存记录</label>
+      <label>Stock product<select aria-label="Stock product" value={product?.id ?? ""} onChange={e => setProductId(e.target.value)}>
+        <option value="">Choose a product</option>{products.map(p => <option key={p.id} value={p.id}>{p.name} · {p.unit ?? "?"} · {p.pack ?? "?"}{p.inactive ? " · 已停用" : ""}</option>)}
       </select></label>
     </section>
     {product && <StockProduct key={product.id} {...{ data, store, supplier, busy, commit, onStatus, product, draft, onApply }} />}
@@ -211,7 +214,8 @@ function StockProduct({ data, store, supplier, busy, commit, onStatus, product, 
           const values = new FormData(e.currentTarget);
           const settings: ReorderSettings = { safety: read(values, "safety"), coverDays: read(values, "coverDays"), packMultiple: read(values, "packMultiple"), maxStock: read(values, "maxStock"), shelfLife: read(values, "shelfLife") };
           const cover = Number(settings.coverDays), life = Number(settings.shelfLife);
-          const multiple = decimal(settings.packMultiple || product.step, 3), step = decimal(product.step, 3);
+          const increment = stepForProduct(product);
+          const multiple = decimal(settings.packMultiple || increment, 3), step = decimal(increment, 3);
           if (decimal(settings.safety, 3) === null || !Number.isInteger(cover) || cover < 1 || cover > 90 || !multiple || !step || multiple % step !== 0n ||
               (settings.maxStock && decimal(settings.maxStock, 3) === null) || (settings.shelfLife && (!Number.isInteger(life) || life < 1 || life > 365))) {
             return onStatus("Check safety stock, coverage days (1–90), pack multiple, storage limit and shelf life (1–365).");
@@ -220,7 +224,7 @@ function StockProduct({ data, store, supplier, busy, commit, onStatus, product, 
         }}>
           <div className={styles.grid}>
             {([["safety", "Safety stock"], ["coverDays", "Coverage days"], ["packMultiple", "Purchase multiple"], ["maxStock", "Storage limit"], ["shelfLife", "Shelf life days"]] as const).map(([field, label]) =>
-              <label key={field}>{label}<input name={field} inputMode="decimal" defaultValue={savedSettings?.[field] ?? (field === "packMultiple" ? product.step : "")} /></label>)}
+              <label key={field}>{label}<input name={field} inputMode="decimal" defaultValue={savedSettings?.[field] ?? (field === "packMultiple" ? stepForProduct(product) : "")} /></label>)}
           </div>
           <button type="submit" disabled={busy}>Save reorder settings</button>
         </form>

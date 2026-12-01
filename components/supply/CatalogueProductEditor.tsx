@@ -1,9 +1,11 @@
 import { useState } from "react";
-import { purchaseCategoryLabels, categoryOrder, type ProductCategory } from "../../lib/supply/categories";
+import { catalogueCategories, type ProductCategory } from "../../lib/supply/categories";
 import { canonical, key, priceFor, type Data } from "../../lib/supply/model";
 import type { Product } from "../../lib/supply/catalog";
 import { findProductDuplicate, supplierNames, validateManualProduct, type ProductInput } from "../../lib/supply/manual-products";
 import { ProductDetailsEditor } from "./ProductDetails";
+import { defaultPurchaseStep, stepForProduct } from "../../lib/supply/purchase-quantity";
+import { purchaseUnitLabel } from "../../lib/supply/unit-label";
 import type { Commit } from "./SupplyOrder";
 import styles from "../../styles/Supply.module.css";
 
@@ -19,7 +21,8 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
   const [initialInput] = useState<ProductInput>(() => ({
     id: product?.id ?? crypto.randomUUID(), supplier: product?.supplier ?? supplier,
     code: product?.code ?? "", name: product?.name ?? "", pack: product?.pack ?? "", unit: product?.unit ?? "",
-    step: product?.step ?? "1", amount: currentPrice?.amount ?? "", currency: currentPrice?.currency ?? product?.referenceTerms?.currency ?? "",
+    step: product ? stepForProduct(product) : "1", stepExplicit: product?.stepExplicit,
+    amount: currentPrice?.amount ?? "", currency: currentPrice?.currency ?? product?.referenceTerms?.currency ?? "",
     basis: currentPrice?.basis ?? product?.referenceTerms?.basis ?? "unknown", effective: currentPrice?.effective ?? "", inactive: !!product?.inactive,
   }));
   const [input, setInput] = useState(initialInput);
@@ -52,11 +55,18 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
       <label>分类<select aria-label="分类" value={category} onChange={event => {
         setCategory(event.target.value as ProductCategory | ""); setDirty(true);
       }}><option value="">自动分类</option>
-        {categoryOrder.map(value => <option value={value} key={value}>{purchaseCategoryLabels[value]}</option>)}
+        {catalogueCategories(data.productCategories).map(row => <option value={row.id} key={row.id}>{row.label}</option>)}
       </select></label>
       <label>规格<input maxLength={160} value={input.pack} onChange={event => change({ pack: event.target.value })} /></label>
-      <label>购买单位<input maxLength={40} value={input.unit} disabled={!!shared && !!currentPrice} placeholder="例如 BAG、CTN 或 KG" onChange={event => change({ unit: event.target.value })} /></label>
-      <label>购买数量步长<input inputMode="decimal" value={input.step} onChange={event => change({ step: event.target.value })} /></label>
+      <label>购买单位<input maxLength={40} value={input.unit} disabled={!!shared && !!currentPrice} placeholder="例如 CS、CTN 或 KG" onChange={event => {
+        const unit = event.target.value;
+        change({ unit, step: input.stepExplicit ? input.step : defaultPurchaseStep(unit) });
+      }} /></label>
+      <label>每次加减数量 · {purchaseUnitLabel(input.unit || null)}
+        <input aria-label="每次加减数量" inputMode="decimal" value={input.step}
+          onChange={event => change({ step: event.target.value, stepExplicit: true })} />
+        <small>按箱、瓶、罐或包采购时用整数；包装内件数不影响步长。</small>
+      </label>
       <label>参考单价<input inputMode="decimal" disabled={lockExistingPrice} placeholder="留空为未知" value={input.amount} onChange={event => change({ amount: event.target.value })} /></label>
       <label>币种<input maxLength={3} disabled={lockExistingPrice} placeholder="例如 AUD" value={input.currency} onChange={event => change({ currency: event.target.value })} /></label>
       <label>GST 口径<select aria-label="GST 口径" value={input.basis} disabled={lockExistingPrice} onChange={event => change({ basis: event.target.value as ProductInput["basis"] })}>
@@ -66,7 +76,6 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
     </div>
     {restrictedPrice ? <p>现有商品的参考价格仅店主可修改。</p> : shared && product ? <p>现有参考价及其单位请通过「编辑价格」审核并保留历史。</p> :
       audited && <p>当前价格来自已审核发票，请在发票审核中调整。</p>}
-    {product && <label className={styles.check}><input type="checkbox" checked={input.inactive} onChange={event => change({ inactive: event.target.checked })} /> 停用商品</label>}
     {duplicate?.type === "code" && <p role="alert">This supplier already has SKU {duplicate.product.code}: {duplicate.product.name}.</p>}
     {duplicate?.type === "possible" && <>
       <p>Possible duplicate: {duplicate.product.name} · {duplicate.product.pack || "Pack unconfirmed"}.</p>
@@ -75,7 +84,17 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
   </fieldset>;
   return <ProductDetailsEditor product={product} title={product ? "编辑商品" : "添加商品"}
     initial={product ? data.productDetails?.[product.id] : undefined} initialPhotos={product ? data.productPhotos?.[product.id] : undefined}
-    busy={busy} extraFields={product ? <details><summary>采购资料与分类</summary>{fields}</details> : fields}
+    busy={busy} extraFields={product ? <>
+      <details><summary>采购资料与分类</summary>{fields}</details>
+      <section className={styles.card} aria-label="商品状态">
+        <strong>{input.inactive ? "已停用" : "正常采购"}</strong>
+        <p>停用后不再出现在日常采购或补货建议。历史、照片和草稿数量保留；已有草稿须移除该商品或重新启用后才可下单。</p>
+        {input.inactive !== !!product.inactive && <p role="status">保存商品后生效。</p>}
+        <button type="button" disabled={busy} onClick={() => change({ inactive: !input.inactive })}>
+          {input.inactive ? "重新启用" : "停用商品"}
+        </button>
+      </section>
+    </> : fields}
     extraDirty={dirty} onClose={onClose} showPhotosFirst={!!photosFirst} shared={shared}
     onSave={async (details, photos) => {
       if (duplicate?.type === "code") throw new Error("Choose a different SKU. The existing product has been kept.");
@@ -83,7 +102,9 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
       const priceEdited = (["amount", "currency", "basis", "effective"] as const).some(field => input[field] !== initialInput[field]);
       const keepPrice = !!product && (lockExistingPrice || !priceEdited);
       // Editing photos, aliases, notes or category must not alter or re-validate old catalogue fields.
-      const updated = product && JSON.stringify(initialInput) === JSON.stringify(input) ? product :
+      const changedOnlyStatusOrDetails = product && JSON.stringify(initialInput) === JSON.stringify({ ...input, inactive: initialInput.inactive });
+      const updated = changedOnlyStatusOrDetails ? (product.inactive === input.inactive || !product.inactive && !input.inactive
+        ? product : { ...product, inactive: input.inactive }) :
         validateManualProduct({ ...input, supplier: supplierValue }, product, keepPrice);
       const products = product ? data.catalog.products.map(row => row.id === updated.id ? updated : row) : [...data.catalog.products, updated];
       const prices = { ...data.prices };
