@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { isDeferredAttachment, resolveAttachment, type Attachment } from "../../lib/supply/attachments";
 import { PHOTO_ACCEPT, type Photo, type Rotation } from "../../lib/supply/photos";
 import styles from "../../styles/Supply.module.css";
 
@@ -21,32 +22,55 @@ export function PhotoPicker({ label, disabled, onFiles, multiple = true }: {
   </div>;
 }
 
-function useBlobAttribute<T extends HTMLElement>(blob: Blob, attribute: "src" | "href") {
+function useBlobAttribute<T extends HTMLElement>(attachment: Attachment, attribute: "src" | "href", nearViewport = false) {
   const ref = useRef<T>(null);
+  const [result, setResult] = useState<{ attachment: Attachment; failed: boolean }>();
   useEffect(() => {
     const element = ref.current;
     if (!element) return;
-    const url = URL.createObjectURL(blob);
-    element.setAttribute(attribute, url);
-    return () => {
-      element.removeAttribute(attribute);
-      URL.revokeObjectURL(url);
+    let cancelled = false, url: string | undefined, observer: IntersectionObserver | undefined;
+    const load = async () => {
+      try {
+        const blob = await resolveAttachment(attachment);
+        if (cancelled) return;
+        url = URL.createObjectURL(blob);
+        element.setAttribute(attribute, url);
+        setResult({ attachment, failed: false });
+      } catch {
+        if (!cancelled) setResult({ attachment, failed: true });
+      }
     };
-  }, [blob, attribute]);
-  return ref;
+    if (nearViewport && isDeferredAttachment(attachment) && typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          observer?.disconnect();
+          void load();
+        }
+      }, { rootMargin: "160px" });
+      observer.observe(element);
+    } else void load();
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+      element.removeAttribute(attribute);
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [attachment, attribute, nearViewport]);
+  return { ref, ready: result?.attachment === attachment && !result.failed, failed: result?.attachment === attachment && result.failed };
 }
 
-export function BlobLink({ blob, children }: { blob: Blob; children: ReactNode }) {
-  const ref = useBlobAttribute<HTMLAnchorElement>(blob, "href");
-  return <a ref={ref} target="_blank" rel="noopener noreferrer">{children}</a>;
+export function BlobLink({ blob, children }: { blob: Attachment; children: ReactNode }) {
+  const { ref, ready, failed } = useBlobAttribute<HTMLAnchorElement>(blob, "href");
+  return <a ref={ref} target="_blank" rel="noopener noreferrer" aria-disabled={!ready}>
+    {failed ? "附件暂时无法打开" : children}
+  </a>;
 }
 
 export function PhotoImage({ photo, expanded = false }: { photo: Photo; expanded?: boolean }) {
-  const ref = useBlobAttribute<HTMLImageElement>(expanded ? photo.image : photo.thumb, "src");
+  const { ref, failed } = useBlobAttribute<HTMLImageElement>(expanded ? photo.image : photo.thumb, "src", !expanded);
   return <span className={expanded ? styles.photoFull : styles.photoFrame}>
-    {/* An IndexedDB blob is displayed locally at its original aspect ratio. */}
     {/* eslint-disable-next-line @next/next/no-img-element */}
-    <img ref={ref} alt={photo.name} style={{ transform: `rotate(${photo.rotation}deg)` }} />
+    {failed ? <small>照片暂不可用</small> : <img ref={ref} alt={photo.name} decoding="async" style={{ transform: `rotate(${photo.rotation}deg)` }} />}
   </span>;
 }
 

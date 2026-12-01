@@ -1,4 +1,5 @@
 import type { Data } from "./model";
+import { resolveAttachment, type Attachment } from "./attachments.ts";
 import type { Price, Product } from "./catalog";
 import { validCategoryId, type ProductCategory } from "./categories.ts";
 import { stepForProduct } from "./purchase-quantity.ts";
@@ -22,8 +23,8 @@ function definition(product: Product, category?: ProductCategory): ManualEntry {
     inactive: !!product.inactive, referenceTerms: product.referenceTerms, category, stepExplicit: product.stepExplicit };
 }
 
-export function createProductBackup(data: Data) {
-  const payload: Blob[] = [];
+export async function createProductBackup(data: Data) {
+  const payload: Attachment[] = [];
   const records: RecordEntry[] = data.catalog.products.flatMap(product => {
     const details = data.productDetails?.[product.id] ?? EMPTY_DETAILS;
     const photos = data.productPhotos?.[product.id] ?? [];
@@ -40,7 +41,7 @@ export function createProductBackup(data: Data) {
   if (manifest.length > MAX_MANIFEST || total > MAX_BACKUP) throw new Error("Backup exceeds the 250 MB local export limit.");
   const size = new ArrayBuffer(4);
   new DataView(size).setUint32(0, manifest.length);
-  return { file: new Blob([SIGNATURE, size, manifest, ...payload], { type: MIME }), count: records.length };
+  return { file: new Blob([SIGNATURE, size, manifest, ...await Promise.all(payload.map(resolveAttachment))], { type: MIME }), count: records.length };
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);

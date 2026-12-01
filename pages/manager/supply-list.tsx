@@ -15,8 +15,8 @@ import { stepForProduct } from "../../lib/supply/purchase-quantity";
 import { ProductBackup } from "../../components/supply/ProductBackup";
 import { CatalogueProductEditor } from "../../components/supply/CatalogueProductEditor";
 import { FullBackup } from "../../components/supply/FullBackup";
-import { SupplyAccess } from "../../components/supply/SupplyAccess";
-import { sharedSupplyStore, type SharedSupplyStore } from "../../lib/supply/shared-store";
+import { SupplyAccess, SupplyAccessMessage } from "../../components/supply/SupplyAccess";
+import { sharedSupplyStore, SupplyRequestError, type SharedSupplyStore } from "../../lib/supply/shared-store";
 import { draftsBeforeLeaving } from "../../lib/supply/draft-review";
 import { updateReferencePrices, type ReferencePriceInput, type ReferencePriceSource } from "../../lib/supply/reference-prices";
 import { LocalDialog } from "../../components/supply/PhotoGallery";
@@ -55,6 +55,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const [data, setData] = useState<Data>();
   const [remote, setRemote] = useState<Awaited<ReturnType<SharedSupplyStore["read"]>>>();
   const [readError, setReadError] = useState("");
+  const [readStatus, setReadStatus] = useState(0);
   const [supplier, setSupplier] = useState(incoming?.sheets[0]?.name ?? "");
   const [tab, setTab] = useState("Supply List");
   const [status, setStatus] = useState("");
@@ -90,7 +91,11 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
         setRemote(result); setData(result.data); setSupplier(result.data.catalog.products[0]?.supplier ?? "");
       }
     }) : load().then(value => { if (mounted) setData(value); }))
-      .catch(error => { if (mounted) setReadError(error instanceof Error ? error.message : "Could not open procurement data."); });
+      .catch(error => {
+        if (!mounted) return;
+        if (adapter && error instanceof SupplyRequestError) setReadStatus(error.status);
+        else setReadError(error instanceof Error ? error.message : "Could not open procurement data.");
+      });
     return () => { mounted = false; };
   }, [adapter]);
   const commit = useCallback(async (next: Data, message: string, importing = false, onFailure?: (reason: string) => void) => {
@@ -197,6 +202,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
     }
   }
 
+  if (readStatus || (adapter && !data && !readError)) return <SupplyAccessMessage status={readStatus} />;
   return (
     <main className={styles.page}>
       <Head><title>Supply List | WAK Staff</title><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" /></Head>

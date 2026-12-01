@@ -26,7 +26,7 @@ export type Cost = { number: string; date: string; category: string; currency: s
 export type ApprovedCost = Cost & { at: string; legacyId?: string; adjustmentOf?: string; reason?: string };
 export type Invoice = Cost & {
   id: string; store: string; supplier: string; kind: "invoice" | "credit"; against: string;
-  digest: string; file?: File; lines: InvoiceLine[]; shipping: string; discount: string;
+  digest: string; file?: import("./attachments").InvoiceAttachment; lines: InvoiceLine[]; shipping: string; discount: string;
   imageDigests?: string[];
   source: "manual" | "pdf_text" | "mock"; raw: { page: number; text: string }[];
   scan: "waiting" | "reading" | "review" | "failed"; scanError?: string; cost?: ApprovedCost; audit: string[];

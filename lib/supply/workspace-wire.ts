@@ -1,6 +1,7 @@
 import type { Data, Invoice } from "./model";
 import { validCategoryId } from "./categories.ts";
 import type { Photo } from "./photos";
+import type { Attachment, DeferredAttachment, InvoiceAttachment } from "./attachments";
 
 type WirePhoto = Omit<Photo, "image" | "thumb"> & { image: string; thumb: string };
 export type WorkspaceWire = Omit<Data, "invoices" | "invoicePhotos" | "productPhotos"> & {
@@ -19,9 +20,9 @@ export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 export const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 export const shortText = (value: unknown, limit = 2000): value is string => typeof value === "string" && value.length <= limit;
 
-export async function packWorkspace(data: Data, put: (blob: Blob, name: string) => Promise<Asset>): Promise<WorkspaceManifest> {
+export async function packWorkspace(data: Data, put: (blob: Attachment, name: string) => Promise<Asset>): Promise<WorkspaceManifest> {
   const assets = new Map<string, Asset>();
-  const append = async (blob: Blob, name: string) => {
+  const append = async (blob: Attachment, name: string) => {
     const asset = await put(blob, name);
     assets.set(asset.id, asset);
     return asset.id;
@@ -128,16 +129,25 @@ export async function unpackWorkspace(manifest: WorkspaceManifest, read: (asset:
   await Promise.all(Array.from({ length: Math.min(queue.length, 4) }, async () => {
     for (let asset = queue.shift(); asset; asset = queue.shift()) files.set(asset.id, await read(asset));
   }));
-  const get = (id: string) => files.get(id)!;
-  const original = (id: string) => {
-    const asset = manifest.assets.find(asset => asset.id === id)!;
-    const file = new File([get(id)], asset.name, { type: asset.type });
+  return materializeWorkspace(manifest.state, id => files.get(id)!, asset => {
+    const file = new File([files.get(asset.id)!], asset.name, { type: asset.type });
     remember?.(asset, file);
     return file;
-  };
+  }, new Map(manifest.assets.map(asset => [asset.id, asset])));
+}
+
+export function unpackSharedWorkspace(manifest: WorkspaceManifest, reference: (asset: Asset) => DeferredAttachment): Data {
+  assertWorkspaceManifest(manifest);
+  const assets = new Map(manifest.assets.map(asset => [asset.id, asset]));
+  const references = new Map(manifest.assets.map(asset => [asset.id, reference(asset)]));
+  // No network access here. This only makes records and attachment metadata available to the UI.
+  return materializeWorkspace(manifest.state, id => references.get(id)!, asset => references.get(asset.id)!, assets);
+}
+
+function materializeWorkspace(state: WorkspaceWire, get: (id: string) => Attachment,
+  original: (asset: Asset) => InvoiceAttachment, assets: Map<string, Asset>): Data {
   const photos = (index: WorkspaceWire["invoicePhotos"]) => Object.fromEntries(Object.entries(index ?? {}).map(([id, rows]) =>
     [id, rows.map(row => ({ ...row, image: get(row.image), thumb: get(row.thumb) }))]));
-  const { state } = manifest;
-  return { ...state, invoices: state.invoices.map(({ file, ...invoice }) => ({ ...invoice, file: file ? original(file) : undefined })),
+  return { ...state, invoices: state.invoices.map(({ file, ...invoice }) => ({ ...invoice, file: file ? original(assets.get(file)!) : undefined })),
     productPhotos: photos(state.productPhotos), invoicePhotos: photos(state.invoicePhotos) };
 }

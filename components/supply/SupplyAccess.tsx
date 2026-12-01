@@ -15,23 +15,26 @@ export function SupplyAccess({ children }: { children: (userId: string) => React
   const [identity, setIdentity] = useState<string>();
   useEffect(() => {
     let current = true;
-    const controller = new AbortController();
     void (async () => {
       try {
         const { data } = await supabase.auth.getSession();
-        if (!data.session) { if (current) setStatus(401); return; }
-        const response = await fetch("/api/supply/access?brief=1", { signal: controller.signal, cache: "no-store",
-          headers: { Authorization: `Bearer ${data.session.access_token}` } });
-        if (current) { setStatus(response.status); if (response.ok) setIdentity(data.session.user.id); }
+        if (!current) return;
+        if (!data.session) setStatus(401);
+        else setIdentity(data.session.user.id);
       } catch { if (current) setStatus(503); }
     })();
-    const { data } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "SIGNED_OUT") { current = false; controller.abort(); setIdentity(undefined); setStatus(401); }
+    const { data } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_OUT") { current = false; setIdentity(undefined); setStatus(401); }
+      if (event === "SIGNED_IN" && session) { setIdentity(session.user.id); setStatus(0); }
     });
-    return () => { current = false; controller.abort(); data.subscription.unsubscribe(); };
+    return () => { current = false; data.subscription.unsubscribe(); };
   }, []);
   if (identity) return children(identity);
+  return <SupplyAccessMessage status={status} />;
+}
 
+// The full workspace read already checks role, signed-in identity and store access.
+export function SupplyAccessMessage({ status }: { status: number }) {
   return <main className={styles.page}>
     <header className={styles.header}><span>WAK STAFF</span><h1>Supplier Ordering</h1></header>
     <p role="status">{status ? messageByStatus[status] ?? "Supplier Ordering could not verify access." : "Checking WAK access…"}</p>

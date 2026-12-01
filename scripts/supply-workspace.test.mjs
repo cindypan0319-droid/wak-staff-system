@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { emptyData, key, totalCost } from "../lib/supply/model.ts";
-import { packWorkspace } from "../lib/supply/workspace-wire.ts";
 import { createSupplyBackup, readSupplyBackup } from "../lib/supply/full-backup.ts";
+import { createProductBackup, readProductBackup } from "../lib/supply/product-backup.ts";
+import { packWorkspace, unpackSharedWorkspace } from "../lib/supply/workspace-wire.ts";
+import { resolveInvoiceFile } from "../lib/supply/attachments.ts";
 import { prepareWorkspaceWrite, verifiedLedger } from "../lib/supply/store-validation.ts";
 import { importChoices, importChoice, reviewedImportBundle } from "../lib/supply/import-review.ts";
 
@@ -95,3 +97,34 @@ test("only an Owner can append verified price history; an old invoice cannot rep
 function awaitableEmpty(data) {
   return { state: structuredClone(data), assets: [] };
 }
+
+test("shared snapshot and metadata-only saves never read originals; exports keep their actual bytes", async () => {
+  const original = new Blob(["original-photo"], {type:"image/jpeg"});
+  const thumb = new Blob(["thumb-photo"], {type:"image/jpeg"});
+  const pdf = new File(["%PDF-private"],"private.pdf",{type:"application/pdf"});
+  const blobs=[original,thumb,pdf];
+  const assets=blobs.map((blob,i)=>({id:`00000000-0000-4000-8000-00000000000${i+1}`,name:i===2?pdf.name:"photo.jpg",type:blob.type,size:blob.size}));
+  const state = emptyData();
+  state.catalog.products=[{id:"photo",name:"Fixture",supplier:"Example",code:"A1",unit:"CTN",pack:null,step:"1",
+    price:null,base:null,gst:null,revision:null,source:[],issues:[]}];
+  state.invoices=[{id:"invoice",file:pdf,lines:[],audit:[]}];
+  state.productPhotos={photo:[{id:"cover",name:"photo.jpg",digest:"a".repeat(64),image:original,thumb,rotation:0}]};
+  const manifest=await packWorkspace(state,async blob=>assets[blobs.indexOf(blob)]);
+  let gets=0;
+  const defer=unpackSharedWorkspace(manifest,asset=>({...asset,load:async()=>{
+    gets++;return blobs[assets.findIndex(a=>a.id===asset.id)];
+  }}));
+  assert.equal(gets,0);
+  assert.equal(defer.invoices[0].file.name,pdf.name);
+  const repacked=await packWorkspace(defer,async ({id,name,size,type})=>({id,name,size,type}));
+  assert.deepEqual(repacked,manifest);
+  assert.equal(gets,0);
+  assert.equal(await (await resolveInvoiceFile(defer.invoices[0].file)).text(),"%PDF-private");
+  const backup=await readSupplyBackup(await createSupplyBackup(defer));
+  assert.equal(await backup.data.productPhotos.photo[0].image.text(),"original-photo");
+  assert.equal(await backup.data.productPhotos.photo[0].thumb.text(),"thumb-photo");
+  assert.equal(await backup.data.invoices[0].file.text(),"%PDF-private");
+  const product=await readProductBackup((await createProductBackup(defer)).file);
+  assert.equal(await product[0].files[0].text(),"original-photo");
+  assert.equal(gets,5);
+});

@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { resolveInvoiceFile } from "../../lib/supply/attachments";
 import { approveCost, canonical, comparePrice, decimal, duplicateCosts, key, matchProduct, money, priceFor, reconciliation, reconciliationNotes, validDate, type Data, type Invoice, type InvoiceLine } from "../../lib/supply/model";
 import { browserTextProvider, identifyFile, localTextProvider, mockInvoiceOcr, recognizePdfText, recognizedFields, type InvoiceRecognitionResult } from "../../lib/supply/recognition";
 import type { WorkspaceRole } from "../../lib/supply/store-validation";
@@ -132,7 +133,7 @@ export function InvoiceReview({ data, store, supplier, busy, commit, onStatus, s
     }
   }
   async function readLocalPdf(invoice: Invoice): Promise<Invoice> {
-    const result = await (sharedRole ? browserTextProvider : localTextProvider).extract(invoice.file!);
+    const result = await (sharedRole ? browserTextProvider : localTextProvider).extract(await resolveInvoiceFile(invoice.file!));
     if (result.source === "pdf_text" && !invoice.recognition && !invoice.number && !invoice.lines.length) {
       return { ...withRecognition(invoice, recognizePdfText(result.raw)), ...result };
     }

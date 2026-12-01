@@ -212,7 +212,7 @@ test("backup restores manual products and previews duplicates without overwritin
   const manual = validateManualProduct({ ...manualInput, inactive: true });
   state.catalog.products = [manual];
   state.productPreferences = { [manual.id]: { category: "sauces" } };
-  const { file, count } = createProductBackup(state);
+  const { file, count } = await createProductBackup(state);
   assert.equal(count, 1, "a manual product with no photo or notes is still exported");
   const rows = await readProductBackup(file);
   const blank = emptyData();
@@ -227,7 +227,7 @@ test("backup restores manual products and previews duplicates without overwritin
   assert.equal((await restoreProductBackup(existing, rows, new Set([manual.id]))).restored, 0);
   const noSku = emptyData();
   noSku.catalog.products = [{ ...manual, code: "" }];
-  const noSkuRows = await readProductBackup(createProductBackup(noSku).file);
+  const noSkuRows = await readProductBackup((await createProductBackup(noSku)).file);
   assert.equal(previewProductBackup(existing, noSkuRows)[0].state, "possible");
   assert.equal((await restoreProductBackup(existing, noSkuRows, new Set())).restored, 0);
   assert.equal((await restoreProductBackup(existing, noSkuRows, new Set([manual.id]))).data.catalog.products.length, 2);
