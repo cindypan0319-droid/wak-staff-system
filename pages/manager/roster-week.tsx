@@ -1,5 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
+import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
+import { CoverageSummary, CreateRosterShift, RosterDateNav, StaffingOverride, useStaffingTargets } from "../../components/RosterControls";
+import styles from "../../components/RosterControls.module.css";
+import { checkRosterOverlap, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterShiftTimes,
+  rosterWeekday, rosterWeekdayLabel, rosterWeekStart, shiftRosterDate, staffingCoverage } from "../../lib/rosterCalendar";
+import { readRosterRows, type RosterRow } from "../../lib/rosterRows";
+import { rosterRateColumn } from "../../lib/rosterCreateRate";
 
 type Profile = {
   id: string;
@@ -104,7 +111,6 @@ const dayLabels = ["THU", "FRI", "SAT", "SUN", "MON", "TUE", "WED"] as const;
 
 const WAK_BLUE = "#1E5A9E";
 const WAK_RED = "#ED1C24";
-const WAK_BG = "#F5F6F8";
 const CARD_BG = "#FFFFFF";
 const BORDER = "#E5E7EB";
 const TEXT = "#111827";
@@ -134,15 +140,6 @@ function toISODate(d: Date) {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-function getThisWeekThuISO() {
-  const now = new Date();
-  const dow = now.getDay();
-  const diffToThu = (dow - 4 + 7) % 7;
-  const thu = new Date(now);
-  thu.setHours(0, 0, 0, 0);
-  thu.setDate(now.getDate() - diffToThu);
-  return toISODate(thu);
-}
 
 function addDaysISO(iso: string, days: number) {
   const d = new Date(iso + "T00:00:00");
@@ -171,18 +168,11 @@ function weekRangeText(weekStartISO: string) {
 }
 
 function fmtTime(iso: string) {
-  return new Date(iso).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+  return melbourneTime(Date.parse(iso));
 }
 
 function dayIndexFromISO(iso: string) {
-  const d = new Date(iso);
-  const dow = d.getDay();
-  const map: Record<number, number> = { 4: 0, 5: 1, 6: 2, 0: 3, 1: 4, 2: 5, 3: 6 };
-  return map[dow];
+  return (rosterWeekday(melbourneDate(Date.parse(iso))) + 3) % 7;
 }
 
 function overlaps(aStartISO: string, aEndISO: string, bStartISO: string, bEndISO: string) {
@@ -616,7 +606,34 @@ function getShiftVisual(r: ShiftCostRow) {
 
 export default function RosterWeek() {
   const [storeId] = useState("MOOROOLBARK");
-  const [weekStart, setWeekStart] = useState(() => getThisWeekThuISO());
+  const [selectedDate, setSelectedDate] = useState(() => melbourneDate());
+  const weekStart = rosterWeekStart(selectedDate);
+  const [desktopDay, setDesktopDay] = useState(false);
+  const [createAt, setCreateAt] = useState<{ date: string; staffId?: string } | null>(null);
+  const [coverAt, setCoverAt] = useState<RosterRow | null>(null);
+  const [access, setAccess] = useState<"checking" | "allowed" | "denied">("checking");
+  const [coverage, setCoverage] = useState<{ week: string; rows: RosterRow[] | null }>();
+  const coverageRows = coverage?.week === weekStart ? coverage.rows : undefined;
+  const rosterRequest = useRef(0);
+  const staffing = useStaffingTargets(storeId);
+  const [staffingDirty, setStaffingDirty] = useState(false);
+  const [staffingRevision, setStaffingRevision] = useState(0);
+  const leaving = useRef(false);
+  useEffect(() => {
+    let live = true;
+    async function check() {
+      const user = await readCurrentUser();
+      if (!live) return;
+      if (user.status === "unauthenticated") { window.location.href = "/"; return; }
+      if (user.status !== "authenticated") { setAccess("denied"); return; }
+      const profile = await readCurrentProfile(user.user.id);
+      if (!live) return;
+      setAccess(profile.status === "loaded" && profile.profile.is_active === true &&
+        ["MANAGER", "OWNER"].includes(profile.profile.role ?? "") ? "allowed" : "denied");
+    }
+    void check();
+    return () => { live = false; };
+  }, []);
 
   const range = useMemo(() => {
     const start = new Date(weekStart + "T00:00:00");
@@ -651,12 +668,16 @@ export default function RosterWeek() {
   const [ratesLoading, setRatesLoading] = useState<boolean>(false);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerDirty, setDrawerDirty] = useState(false);
+  const drawerLock = useRef(false);
+  const [drawerSaving, setDrawerSaving] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"shift" | "unavail" | "leave">("shift");
   const [drawerMode, setDrawerMode] = useState<"add" | "edit">("add");
   const [drawerStaffId, setDrawerStaffId] = useState<string>("");
   const [drawerReassignStaffId, setDrawerReassignStaffId] = useState<string>("");
   const [drawerDayIdx, setDrawerDayIdx] = useState<number>(0);
   const [drawerShiftId, setDrawerShiftId] = useState<number | null>(null);
+  const [drawerEditDate, setDrawerEditDate] = useState("");
 
   const [drawerStartTime, setDrawerStartTime] = useState<string>("17:00");
   const [drawerEndTime, setDrawerEndTime] = useState<string>("21:00");
@@ -697,7 +718,7 @@ export default function RosterWeek() {
     return true;
   }
 
-  async function getHourlyRateForShift(staffId: string, shiftStartISO: string): Promise<number> {
+  async function getHourlyRateForShift(staffId: string, date: string): Promise<number> {
     const { data, error } = await supabase
       .from("staff_pay_rates")
       .select("weekday_rate, saturday_rate, sunday_rate, holiday_rate")
@@ -709,14 +730,7 @@ export default function RosterWeek() {
       throw new Error("Could not find pay rate for this staff member.");
     }
 
-    if (isVictoriaPublicHolidayISO(shiftStartISO)) {
-      return Number(data.holiday_rate ?? 0);
-    }
-
-    const day = new Date(shiftStartISO).getDay();
-    if (day === 6) return Number(data.saturday_rate ?? 0);
-    if (day === 0) return Number(data.sunday_rate ?? 0);
-    return Number(data.weekday_rate ?? 0);
+    return Number(data[rosterRateColumn(date, "roster")] ?? 0);
   }
 
   async function loadProfiles() {
@@ -794,31 +808,21 @@ export default function RosterWeek() {
   }
 
   async function loadShiftCosts() {
-    setMsg("");
-
-    const r = await supabase
+    const id = ++rosterRequest.current;
+    const window = rosterBounds(weekStart, shiftRosterDate(weekStart, 6));
+    const [r, rosterRows] = await Promise.all([supabase
       .from("shift_costs")
       .select("*")
       .eq("store_id", storeId)
-      .gte("shift_start", range.start.toISOString())
-      .lt("shift_start", range.end.toISOString())
-      .order("shift_start", { ascending: true });
+      .gte("shift_start", window.startISO)
+      .lt("shift_start", window.endISO)
+      .order("shift_start", { ascending: true }),
+      readRosterRows(supabase, storeId, window.startISO, window.endISO).catch(() => null)]);
+    if (id !== rosterRequest.current) return;
+    setCoverage({ week: weekStart, rows: rosterRows });
 
-    if (r.error) {
-      setMsg("❌ Cannot load shifts: " + r.error.message);
-      setRows([]);
-      return;
-    }
-
-    const metaRes = await supabase
-      .from("shifts")
-      .select("id, shift_status, covered_by_staff_id, parent_shift_id, cover_note")
-      .eq("store_id", storeId)
-      .gte("shift_start", range.start.toISOString())
-      .lt("shift_start", range.end.toISOString());
-
-    if (metaRes.error) {
-      setMsg("❌ Cannot load shift status: " + metaRes.error.message);
+    if (r.error || !rosterRows) {
+      setMsg("暂时无法读取完整周排班，请刷新重试。");
       setRows([]);
       return;
     }
@@ -833,7 +837,7 @@ export default function RosterWeek() {
       }
     > = {};
 
-    for (const s of metaRes.data ?? []) {
+    for (const s of rosterRows) {
       metaById[(s as any).id] = {
         shift_status: normalizeShiftStatus((s as any).shift_status),
         covered_by_staff_id: (s as any).covered_by_staff_id ?? null,
@@ -1151,35 +1155,6 @@ export default function RosterWeek() {
     }
   }
 
-  async function handleNextWeek() {
-    try {
-      setCopyLoading(true);
-      const nextWeek = addDaysISO(weekStart, 7);
-
-      const nextHas = await weekHasAnyShifts(nextWeek);
-      if (!nextHas) {
-        const result = await copyWeekShifts(weekStart, nextWeek);
-
-        if (result.ok) {
-          setMsg(
-            `✅ Copied ${result.count} shift(s) to next week.${
-              (result.skippedInactive ?? 0) > 0
-                ? ` Skipped ${result.skippedInactive ?? 0} shift(s) because the employee is inactive.`
-                : ""
-            }`
-          );
-        } else if (result.reason === "SOURCE_EMPTY") {
-          setMsg("ℹ️ Current week has no shifts, so next week stays empty.");
-        }
-      }
-
-      setWeekStart(nextWeek);
-    } catch (e: any) {
-      setMsg("❌ Failed to open next week: " + (e?.message ?? "Unknown error"));
-    } finally {
-      setCopyLoading(false);
-    }
-  }
 
   async function handleCopyFromPreviousWeek() {
     try {
@@ -1269,11 +1244,14 @@ export default function RosterWeek() {
   }
 
   useEffect(() => {
+    if (access !== "allowed") return;
     loadProfiles();
     loadPayRates();
-  }, []);
+  }, [access]);
 
   useEffect(() => {
+    if (access !== "allowed") return;
+    setRows([]);
     loadShiftCosts();
     loadTimeClocks();
     loadDailySalesTotals();
@@ -1284,7 +1262,7 @@ export default function RosterWeek() {
     loadPublishedStatus();
     loadPayRates();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [weekStart]);
+  }, [weekStart, access]);
 
   const payRateByStaff = useMemo(() => {
     const map: Record<string, StaffPayRateRow> = {};
@@ -1694,7 +1672,7 @@ export default function RosterWeek() {
     return out;
   }, [staffIds, countedRows, paidLeaveEvents, payRateByStaff]);
 
-  const todayISO = toISODate(new Date());
+  const todayISO = melbourneDate();
 
   const holidayMap = useMemo(() => {
     const years = Array.from(new Set(dayDates.map((d) => d.getFullYear())));
@@ -1708,8 +1686,36 @@ export default function RosterWeek() {
   }, [dayDates]);
 
   function closeDrawer() {
+    setDrawerDirty(false);
     setDrawerOpen(false);
   }
+  function discardDrawer() {
+    if (drawerLock.current) return false;
+    if (drawerDirty && !window.confirm("有未保存的修改。继续将放弃这些修改。取消可返回保存。")) return false;
+    closeDrawer();
+    return true;
+  }
+  function selectRosterDate(date: string) {
+    if (date === selectedDate || copyLoading || ratesLoading || pubLoading) return;
+    if (drawerOpen && !discardDrawer()) return;
+    if (!discardStaffing()) return;
+    setMsg("");
+    setSelectedDate(date);
+  }
+  function discardStaffing() {
+    if (!staffingDirty) return true;
+    if (!window.confirm("当日人数需求尚未保存。要放弃修改吗？")) return false;
+    setStaffingDirty(false);
+    setStaffingRevision(value => value + 1);
+    return true;
+  }
+  useEffect(() => {
+    function protect(event: BeforeUnloadEvent) {
+      if (!leaving.current && (drawerDirty || drawerSaving || staffingDirty)) event.preventDefault();
+    }
+    window.addEventListener("beforeunload", protect);
+    return () => window.removeEventListener("beforeunload", protect);
+  }, [drawerDirty, drawerSaving, staffingDirty]);
 
   function openDrawerFromCell(staffId: string, dayIdx: number) {
     if (!isStaffActive(staffId)) {
@@ -1736,9 +1742,10 @@ export default function RosterWeek() {
     setMsg("");
   }
 
-  function openDrawerForEditShift(r: ShiftCostRow) {
+  function openDrawerForEditShift(r: Pick<ShiftCostRow, "shift_id" | "staff_id" | "shift_start" | "shift_end">) {
     const dayIdx = dayIndexFromISO(r.shift_start);
 
+    setDrawerEditDate(melbourneDate(Date.parse(r.shift_start)));
     setDrawerStaffId(r.staff_id);
     setDrawerReassignStaffId(r.staff_id);
     setDrawerDayIdx(dayIdx);
@@ -1746,8 +1753,8 @@ export default function RosterWeek() {
     setDrawerTab("shift");
     setDrawerMode("edit");
     setDrawerShiftId(r.shift_id);
-    setDrawerStartTime(toTimeInputHHMM(r.shift_start));
-    setDrawerEndTime(toTimeInputHHMM(r.shift_end));
+    setDrawerStartTime(melbourneTime(Date.parse(r.shift_start)));
+    setDrawerEndTime(melbourneTime(Date.parse(r.shift_end)));
 
     setUnStartTime("17:00");
     setUnEndTime("21:00");
@@ -1829,16 +1836,19 @@ export default function RosterWeek() {
     [drawerUnavailInCell]
   );
 
-  function warnIfUnavailable(staffId: string, startISO: string, endISO: string) {
+  function findUnavailability(staffId: string, startISO: string, endISO: string) {
     const list = allEvents.filter((u) => u.staff_id === staffId && u.store_id === storeId);
 
-    const hit = list.find((u) => {
+    return list.find((u) => {
       const cat = getEventCategory(u.reason, u.kind);
       if (cat !== "UNAVAILABLE") return false;
       if (u.kind === "recurring" && u.isSkippedThisWeek) return false;
       return overlaps(startISO, endISO, u.start_at, u.end_at);
     });
+  }
 
+  function warnIfUnavailable(staffId: string, startISO: string, endISO: string) {
+    const hit = findUnavailability(staffId, startISO, endISO);
     if (hit) {
       const reason = hit.reason ? ` (${hit.reason})` : "";
       setMsg(`⚠️ Warning: staff unavailable overlaps this time${reason}. (Still allowed)`);
@@ -1846,99 +1856,42 @@ export default function RosterWeek() {
   }
 
   async function saveShiftFromDrawer() {
+    if (!drawerShiftId || !drawerDayDate || drawerLock.current) return;
+    const targetStaffId = drawerReassignStaffId || drawerStaffId;
+    const times = rosterShiftTimes(drawerEditDate, drawerStartTime, drawerEndTime);
+    if (!targetStaffId || !times) { setMsg("请检查员工和班次时间。"); return; }
+    drawerLock.current = true;
+    setDrawerSaving(true);
     setMsg("");
-
-    if (!drawerStaffId) {
-      setMsg("❌ Missing staff.");
-      return;
-    }
-    if (!drawerDayDate) {
-      setMsg("❌ Missing day.");
-      return;
-    }
-    if (!drawerStartTime || !drawerEndTime) {
-      setMsg("❌ Please fill start and end time.");
-      return;
-    }
-
-    const targetStaffId = drawerMode === "edit" ? drawerReassignStaffId || drawerStaffId : drawerStaffId;
-    const isNewAssignment = drawerMode === "add" || targetStaffId !== drawerStaffId;
-    if (isNewAssignment && !(await confirmStaffStillActive(targetStaffId))) return;
-
-    const startISO = buildISOFromDayAndTime(drawerDayDate, drawerStartTime);
-    let endISO = buildISOFromDayAndTime(drawerDayDate, drawerEndTime);
-
-    if (new Date(endISO).getTime() <= new Date(startISO).getTime()) {
-      const end = new Date(endISO);
-      end.setDate(end.getDate() + 1);
-      endISO = end.toISOString();
-    }
-
-    warnIfUnavailable(targetStaffId, startISO, endISO);
-
-    const { data: userData } = await supabase.auth.getUser();
-    const uid = userData.user?.id ?? null;
-
-    let hourlyRate = 0;
     try {
-      hourlyRate = await getHourlyRateForShift(targetStaffId, startISO);
-    } catch (e: any) {
-      setMsg("❌ " + (e?.message ?? "Could not determine hourly rate."));
-      return;
-    }
-
-    if (drawerMode === "add") {
-      const ins = await supabase.from("shifts").insert(
-        [
-          {
-            store_id: storeId,
-            staff_id: targetStaffId,
-            shift_start: startISO,
-            shift_end: endISO,
-            break_minutes: 0,
-            hourly_rate: hourlyRate,
-            created_by: uid,
-          },
-        ],
-        { returning: "minimal" } as any
-      );
-
-      if (ins.error) {
-        setMsg("❌ Add failed: " + ins.error.message);
+      if (targetStaffId !== drawerStaffId && !(await confirmStaffStillActive(targetStaffId))) return;
+      const { startISO, endISO } = times;
+      const sameTimeRows = await readRosterRows(supabase, storeId, startISO, endISO);
+      if (checkRosterOverlap(sameTimeRows, targetStaffId, startISO, endISO, drawerShiftId).overlap) {
+        setMsg("该员工已有重叠班次，请调整时间。");
         return;
       }
-
-      setMsg((prev) => (prev.startsWith("⚠️") ? prev + " ✅ Shift added." : "✅ Added!"));
+      warnIfUnavailable(targetStaffId, startISO, endISO);
+      // Editing times for the same employee does not rewrite the stored break or rate.
+      const reassignment = targetStaffId !== drawerStaffId ?
+        { hourly_rate: await getHourlyRateForShift(targetStaffId, drawerEditDate) } : {};
+      const { error } = await supabase.from("shifts")
+        .update({ staff_id: targetStaffId, shift_start: startISO, shift_end: endISO, ...reassignment })
+        .eq("id", drawerShiftId).eq("store_id", storeId).select("id").maybeSingle().then(result => ({
+          error: result.error ?? (result.data ? null : new Error("班次未更新，请刷新后重试。")),
+        }));
+      if (error) throw error;
+      setMsg(prev => prev.startsWith("⚠️") ? prev + " 班次已保存。" : "班次已保存。");
       closeDrawer();
       await loadShiftCosts();
-      return;
+    } catch {
+      setMsg("未能保存班次，请检查员工和当前排班后重试。");
+    } finally {
+      drawerLock.current = false;
+      setDrawerSaving(false);
     }
-
-    if (!drawerShiftId) {
-      setMsg("❌ Missing shift id.");
-      return;
-    }
-
-    const up = await supabase
-      .from("shifts")
-      .update({
-        staff_id: targetStaffId,
-        shift_start: startISO,
-        shift_end: endISO,
-        break_minutes: 0,
-        hourly_rate: hourlyRate,
-      })
-      .eq("id", drawerShiftId);
-
-    if (up.error) {
-      setMsg("❌ Update failed: " + up.error.message);
-      return;
-    }
-
-    setMsg((prev) => (prev.startsWith("⚠️") ? prev + " ✅ Shift updated." : "✅ Updated!"));
-    closeDrawer();
-    await loadShiftCosts();
   }
+
 
   async function deleteShiftFromDrawer() {
     setMsg("");
@@ -2206,11 +2159,22 @@ export default function RosterWeek() {
     downloadCSV(`roster_week_${storeId}_${weekStart}.csv`, [header, ...shiftLines, ...leaveLines].join("\n"));
   }
 
+  if (access !== "allowed") return <main className={styles.shell}>
+    <h1>Roster</h1><p role="status">{access === "checking" ? "正在检查权限…" : "只有已启用的 Manager 或 Owner 可以查看排班管理。"}</p>
+    <a href="/staff/home">返回首页</a>
+  </main>;
+  const weekDates = Array.from({ length: 7 }, (_, index) => shiftRosterDate(weekStart, index));
+  const dayWindow = rosterBounds(selectedDate, selectedDate);
+  const dayRows = coverageRows?.filter(row => Date.parse(row.shift_start) < Date.parse(dayWindow.endISO) &&
+    Date.parse(row.shift_end) > Date.parse(dayWindow.startISO) &&
+    !["CANCELLED", "DELETED"].includes(String(row.shift_status ?? "SCHEDULED").toUpperCase()))
+    .sort((a, b) => Date.parse(a.shift_start) - Date.parse(b.shift_start) || a.id - b.id);
+  const busy = copyLoading || ratesLoading || pubLoading;
   return (
-    <div style={{ background: WAK_BG, minHeight: "100vh", padding: 20, position: "relative" }}>
+    <div className={`${styles.shell} ${desktopDay ? styles.desktopDay : ""}`}>
       {drawerOpen && (
         <div
-          onClick={closeDrawer}
+          onClick={discardDrawer}
           style={{
             position: "fixed",
             inset: 0,
@@ -2221,11 +2185,17 @@ export default function RosterWeek() {
       )}
 
       <div
+        className={styles.drawer}
+        hidden={!drawerOpen}
+        role="dialog"
+        aria-modal={drawerOpen || undefined}
+        aria-label="班次及可用时间"
+        onChangeCapture={() => setDrawerDirty(true)}
         style={{
           position: "fixed",
           top: 0,
           right: 0,
-          height: "100vh",
+          height: "100dvh",
           width: 400,
           background: "#fff",
           borderLeft: `1px solid ${BORDER}`,
@@ -2238,9 +2208,11 @@ export default function RosterWeek() {
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-          <div style={{ fontWeight: 900, color: TEXT }}>Edit — {dayLabels[drawerDayIdx]}</div>
+          <div style={{ fontWeight: 900, color: TEXT }}>{drawerMode === "edit" ? "编辑班次" : "管理排班"} · {dayLabels[drawerDayIdx]}</div>
           <button
-            onClick={closeDrawer}
+            aria-label="关闭编辑"
+            disabled={drawerSaving}
+            onClick={discardDrawer}
             style={{
               border: `1px solid ${BORDER}`,
               background: "#fff",
@@ -2271,7 +2243,7 @@ export default function RosterWeek() {
             ) : null}
           </div>
           <div>
-            <b>Date:</b> {drawerDayDate ? fmtHeaderDate(drawerDayDate) : "—"}
+            <b>日期：</b> {drawerMode === "edit" ? rosterDateLabel(drawerEditDate) : drawerDayDate ? fmtHeaderDate(drawerDayDate) : "—"}
           </div>
           {drawerDayDate && holidayMap[toISODate(drawerDayDate)] ? (
             <div style={{ marginTop: 6, color: HOLIDAY_TEXT, fontWeight: 800 }}>
@@ -2341,16 +2313,23 @@ export default function RosterWeek() {
           </button>
         </div>
 
-        {drawerTab === "shift" ? (
+        {drawerOpen && msg && <p role="status">{msg}</p>}
+        {drawerTab === "shift" && drawerMode === "add" ? (
+          <button type="button" className={styles.primary} onClick={() => {
+            if (drawerDayDate && discardDrawer()) setCreateAt({ date: toISODate(drawerDayDate), staffId: drawerStaffId });
+          }}>＋ 添加班次</button>
+        ) : null}
+        {drawerTab === "shift" && drawerMode === "edit" ? (
           <div>
             <div style={{ fontSize: 12, color: MUTED, marginBottom: 8 }}>
-              Mode: <b>{drawerMode === "add" ? "ADD" : "EDIT"}</b>
+              班次时间
             </div>
 
             {drawerMode === "edit" ? (
               <div style={{ marginBottom: 10 }}>
-                <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>Assigned employee</div>
+                <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>员工</div>
                 <select
+                  aria-label="编辑班次员工"
                   value={drawerReassignStaffId}
                   onChange={(e) => setDrawerReassignStaffId(e.target.value)}
                   style={inputStyle("100%")}
@@ -2368,8 +2347,9 @@ export default function RosterWeek() {
             ) : null}
 
             <div style={{ marginBottom: 10 }}>
-              <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>Start (24h)</div>
+              <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>开始时间（24 小时制）</div>
               <input
+                aria-label="编辑开始时间"
                 type="time"
                 value={drawerStartTime}
                 onChange={(e) => setDrawerStartTime(e.target.value)}
@@ -2378,26 +2358,31 @@ export default function RosterWeek() {
             </div>
 
             <div style={{ marginBottom: 12 }}>
-              <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>End (24h)</div>
+              <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>结束时间（24 小时制）</div>
               <input
+                aria-label="编辑结束时间"
                 type="time"
                 value={drawerEndTime}
                 onChange={(e) => setDrawerEndTime(e.target.value)}
                 style={inputStyle("100%")}
               />
               <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>
-                If end time is earlier than start, it will be treated as overnight.
+                结束时间早于开始时间时，按次日结束。
               </div>
             </div>
 
             <div style={{ display: "flex", gap: 8 }}>
               <div style={{ flex: 1 }}>
-                {actionButton(drawerMode === "add" ? "Save Shift" : "Save Changes", saveShiftFromDrawer, {
+                {actionButton(drawerSaving ? "保存中…" : "保存修改", saveShiftFromDrawer, {
                   primary: true,
-                  disabled: drawerMode === "add" && !drawerStaffActive,
+                  disabled: drawerSaving,
                 })}
               </div>
-              {drawerMode === "edit" ? actionButton("Delete", deleteShiftFromDrawer, { danger: true }) : null}
+              <details><summary>更多操作</summary>
+                {actionButton("删除班次", () => {
+                  if (window.confirm("确认删除此班次？")) void deleteShiftFromDrawer();
+                }, { danger: true, disabled: drawerSaving })}
+              </details>
             </div>
           </div>
         ) : null}
@@ -2657,6 +2642,14 @@ export default function RosterWeek() {
         ) : null}
       </div>
 
+      {createAt && <CreateRosterShift source="roster" date={createAt.date} initialStaff={createAt.staffId}
+        staff={activeProfiles.map(p => ({ id: p.id, name: staffName(p.id) }))}
+        unavailable={(staffId, start, end) => !!findUnavailability(staffId, start, end)}
+        onClose={() => setCreateAt(null)} onSaved={async message => { setMsg(message); await loadShiftCosts(); }} />}
+      {coverAt && <CreateRosterShift source="roster" date={melbourneDate(Date.parse(coverAt.shift_start))}
+        staff={activeProfiles.filter(p => p.id !== coverAt.staff_id).map(p => ({ id: p.id, name: staffName(p.id) }))}
+        cover={{ id: coverAt.id, staffName: staffName(coverAt.staff_id), start: fmtTime(coverAt.shift_start), end: fmtTime(coverAt.shift_end) }}
+        onClose={() => setCoverAt(null)} onSaved={async message => { setMsg(message); await loadShiftCosts(); }} />}
       <div style={{ maxWidth: 1480, margin: "0 auto" }}>
         <div
           style={{
@@ -2678,16 +2671,79 @@ export default function RosterWeek() {
             }}
           >
             <div>
-              <h1 style={{ margin: 0, color: TEXT }}>Roster (Week)</h1>
+              <h1 style={{ margin: 0, color: TEXT }}>Roster · 排班</h1>
               <div style={{ marginTop: 6, color: MUTED }}>
-                Weekly roster planning and availability management
+                Melbourne 时间 · 周四至周三
               </div>
             </div>
 
-            <div>{actionButton("← Back to Home", () => (window.location.href = "/staff/home"))}</div>
+            <div>{actionButton("← 返回首页", () => {
+              if ((!drawerOpen || discardDrawer()) && discardStaffing()) {
+                leaving.current = true; window.location.href = "/staff/home";
+              }
+            })}</div>
+          </div>
+          <div style={{ marginTop: 12 }}><RosterDateNav date={selectedDate} disabled={busy}
+            onShift={days => selectRosterDate(shiftRosterDate(selectedDate, days))}
+            onPick={selectRosterDate}
+            onToday={() => selectRosterDate(melbourneDate())} /></div>
+          <div className={styles.desktopToggle} style={{ marginTop: 10 }}>
+            {subtleButton(desktopDay ? "切换到周视图" : "切换到日视图", () => {
+              if (discardStaffing()) setDesktopDay(value => !value);
+            })}
           </div>
         </div>
 
+        {msg && <p className={styles.panel} role="status">{msg}</p>}
+        <section className={styles.dayOnly} aria-label="日排班">
+          <div className={styles.panel}>
+            <div className={styles.weekStrip} aria-label="本周排班概况">
+              {weekDates.map(date => {
+                const periods = coverageRows ? staffingCoverage(date, coverageRows, staffing.targets[date]) : [];
+                const short = periods.some(period => period.min < period.needed);
+                const excess = periods.some(period => period.max > period.needed);
+                const status = !coverageRows ? "—" : short && excess ? "缺/超" : short ? "缺人" : excess ? "超员" : "足够";
+                return <button type="button" key={date} aria-pressed={selectedDate === date} disabled={busy}
+                  aria-label={`${rosterDateLabel(date)} · ${status}`} onClick={() => selectRosterDate(date)}>
+                  <strong>{rosterWeekdayLabel(date)}</strong><small>{Number(date.slice(-2))}</small>
+                  <span data-tone={short ? "short" : excess ? "excess" : "enough"}>{status}</span>
+                </button>;
+              })}
+            </div>
+          </div>
+          <div className={styles.panel}>
+            <div className={styles.dayHead}><h2>{rosterDateLabel(selectedDate)}</h2>
+              <button type="button" className={styles.primary} disabled={busy} onClick={() => setCreateAt({ date: selectedDate })}>＋ 添加班次</button>
+            </div>
+            {coverageRows ? <CoverageSummary date={selectedDate} rows={coverageRows} target={staffing.targets[selectedDate]} />
+              : <p role="status">{coverageRows === null ? "排班暂时无法读取。" : "正在读取排班…"}</p>}
+            <StaffingOverride key={`${selectedDate}:${staffingRevision}`} date={selectedDate} target={staffing.targets[selectedDate]}
+              onSave={target => staffing.save(selectedDate, target)} onDirtyChange={setStaffingDirty} />
+            {dayRows?.length ? <ul className={styles.shiftList}>
+              {dayRows.map(row => {
+                const status = row.shift_status === "COVERED" ? "已有替班" : row.parent_shift_id ? "替班" :
+                  row.shift_status === "ABSENT" ? "缺勤" : row.shift_status === "SICK" ? "病假" : null;
+                const startDay = melbourneDate(Date.parse(row.shift_start)), endDay = melbourneDate(Date.parse(row.shift_end));
+                return <li className={styles.shiftCard} key={row.id}>
+                  <div><strong>{staffName(row.staff_id)}</strong>
+                    <span>{startDay < selectedDate ? "上日 " : ""}{fmtTime(row.shift_start)}–{fmtTime(row.shift_end)}{endDay > startDay ? "（跨日）" : ""}</span>
+                    {status && <small>{status}</small>}
+                  </div>
+                  <details><summary aria-label={`班次操作：${staffName(row.staff_id)}`}>⋯</summary>
+                    <div className={styles.controls}><button type="button" onClick={() => {
+                      openDrawerForEditShift({ ...row, shift_id: row.id });
+                    }}>编辑</button>
+                    {!row.parent_shift_id && ["SCHEDULED", "COVERED"].includes(row.shift_status ?? "SCHEDULED") &&
+                      <button type="button" onClick={() => setCoverAt(row)}>部分替班</button>}
+                    <a href={`/manager/clock-adjustment?date=${startDay}#shift-${row.id}`}>打卡与全部替班</a></div>
+                  </details>
+                </li>;
+              })}
+            </ul> : coverageRows ? <p>当天没有班次。</p> : null}
+          </div>
+        </section>
+
+        <div className={styles.weekOnly}>
         <div
           style={{
             border: `1px solid ${BORDER}`,
@@ -2715,16 +2771,7 @@ export default function RosterWeek() {
 
             <div style={{ display: "flex", flexDirection: "column", gap: 10, alignItems: "flex-end" }}>
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                {subtleButton("Prev Week", () => setWeekStart((w) => addDaysISO(w, -7)), {
-                  disabled: copyLoading || ratesLoading,
-                })}
-                {subtleButton("This Week", () => setWeekStart(getThisWeekThuISO()), {
-                  active: true,
-                  disabled: copyLoading || ratesLoading,
-                })}
-                {subtleButton("Next Week", handleNextWeek, {
-                  disabled: copyLoading || ratesLoading,
-                })}
+                {actionButton("＋ 添加班次", () => setCreateAt({ date: selectedDate }), { primary: true, disabled: busy })}
               </div>
 
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
@@ -2760,6 +2807,8 @@ export default function RosterWeek() {
             </div>
           </div>
 
+          <StaffingOverride key={`${selectedDate}:${staffingRevision}`} date={selectedDate} target={staffing.targets[selectedDate]}
+            onSave={target => staffing.save(selectedDate, target)} onDirtyChange={setStaffingDirty} />
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
             {statCard("Week start", weekStart)}
             {statCard(
@@ -2779,21 +2828,6 @@ export default function RosterWeek() {
           </div>
         </div>
 
-
-        {msg && (
-          <div
-            style={{
-              border: `1px solid ${BORDER}`,
-              background: "#fff",
-              padding: "12px 14px",
-              borderRadius: 12,
-              marginBottom: 16,
-              color: TEXT,
-            }}
-          >
-            {msg}
-          </div>
-        )}
 
         <div
           style={{
@@ -2890,6 +2924,10 @@ export default function RosterWeek() {
                         </div>
 
                         <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{fmtHeaderDate(dayDates[i])}</div>
+                        <div style={{ margin: "6px 0" }}>
+                          {coverageRows ? <CoverageSummary compact date={dayISO} rows={coverageRows} target={staffing.targets[dayISO]} /> : null}
+                        </div>
+                        {subtleButton("＋ 添加班次", () => setCreateAt({ date: dayISO }), { disabled: busy })}
 
                         {holidayLabel ? (
                           <div style={{ fontSize: 12, color: HOLIDAY_TEXT, marginTop: 4, fontWeight: 700 }}>
@@ -3218,6 +3256,7 @@ export default function RosterWeek() {
               </tbody>
             </table>
           </div>
+        </div>
         </div>
       </div>
     </div>

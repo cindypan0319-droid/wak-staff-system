@@ -1,0 +1,66 @@
+.controls, .navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.navigation { display: grid; gap: 10px; }
+.dateLabel { color: #1f3651; font-weight: 750; margin: 0; }
+.controls button, .controls input, .dialog button, .dialog select, .dialog input, .staffing button, .staffing input, .weekStrip button {
+  min-height: 44px; font: inherit; color: #1e4b7d; border: 1px solid #c8d5e4; background: white; border-radius: 10px; padding: 7px 10px;
+}
+.controls button, .dialog button, .staffing button, .weekStrip button { cursor: pointer; }
+.controls button:focus-visible, .dialog :focus-visible, .weekStrip button:focus-visible { outline: 3px solid #5c96da; outline-offset: 2px; }
+.controls button:disabled, .dialog button:disabled { opacity: .55; cursor: default; }
+.controls input { max-width: 100%; min-width: 0; }
+.coverage, .coverageCompact { display: grid; gap: 6px; font-size: .83rem; line-height: 1.35; }
+.coverage { grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr)); }
+.coverage > div, .coverageCompact > div { padding: 8px; border-radius: 8px; color: #255044; background: #edf6f1; }
+.coverageCompact > div { padding: 4px 5px; }
+.coverage [data-tone=short], .coverageCompact [data-tone=short] { color: #8b2b22; background: #fff0e9; }
+.coverage [data-tone=excess], .coverageCompact [data-tone=excess] { color: #684a16; background: #fcf4df; }
+.coverage ul, .coverageCompact ul { padding-inline-start: 13px; margin: 4px 0 0; }
+.staffing { color: #364e65; font-size: .86rem; }
+.staffing summary { cursor: pointer; padding: 6px 0; }
+.staffing form { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.staffing label { display: inline-grid; gap: 2px; }
+.staffing input { width: 72px; }
+.dialog {
+  width: min(calc(100% - 24px), 500px); max-height: calc(100dvh - 24px); box-sizing: border-box;
+  border: 1px solid #cbd7e2; border-radius: 18px; padding: 0; color: #17243a; background: white;
+}
+.dialog::backdrop { background: rgb(16 29 47 / 55%); }
+.form { display: grid; gap: 14px; padding: 16px; }
+.form header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.form h2, .form p { margin: 0; }
+.form label { display: grid; gap: 4px; min-width: 0; }
+.form input, .form select { box-sizing: border-box; width: 100%; }
+.presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.presets button { min-height: 46px; padding: 6px; }
+.presets button span { display: block; margin-top: 2px; font-size: .78rem; }
+.presets button[aria-pressed=true], .weekStrip button[aria-pressed=true] { background: #e8f2ff; border-color: #1e5a9e; color: #174979; }
+.customTimes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.preview { background: #edf4fb; color: #1e4b7d; border-radius: 8px; padding: 10px; }
+.dialog .primary, .primary { border: 1px solid #1e5a9e; background: #1e5a9e; color: white; border-radius: 10px; padding: 9px 12px; min-height: 44px; font: inherit; cursor: pointer; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.shell { background: #f5f6f8; min-height: 100vh; padding: 20px; position: relative; }
+.panel { border: 1px solid #e5e7eb; border-radius: 16px; padding: 14px; background: white; margin-bottom: 12px; }
+.panel h2 { margin: 0; font-size: 1.15rem; }
+.dayHead { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.weekStrip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
+.weekStrip button { color: #274970; padding-inline: 2px; min-width: 0; }
+.weekStrip button strong, .weekStrip button small, .weekStrip button span { display: block; font-size: .73rem; }
+.weekStrip button [data-tone=short] { color: #a33427; }
+.weekStrip button [data-tone=excess] { color: #825b11; }
+.weekStrip button [data-tone=enough] { color: #22624b; }
+.shiftList { display: grid; gap: 8px; padding: 0; list-style: none; margin-top: 12px; }
+.shiftCard { display: flex; border: 1px solid #e0e8f0; border-radius: 11px; padding: 10px; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.shiftCard strong, .shiftCard small { display: block; overflow-wrap: anywhere; }
+.shiftCard details { margin-left: auto; }
+.shiftCard summary { cursor: pointer; display: flex; align-items: center; min-height: 44px; min-width: 44px; justify-content: center; }
+.shiftCard a { display: inline-flex; padding: 8px; min-height: 32px; align-items: center; }
+.drawer { box-sizing: border-box; max-width: 100vw; }
+.dayOnly { display: none; }
+.desktopDay .dayOnly { display: block; }
+.desktopDay .weekOnly { display: none; }
+@media (max-width: 760px) {
+  .shell { padding: 10px; }
+  .weekOnly, .desktopToggle { display: none; }
+  .dayOnly { display: block; }
+  .panel { padding: 11px; }
+}

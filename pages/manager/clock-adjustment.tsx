@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
-
-type Range = { startISO: string; endISO: string };
+import { CreateRosterShift, CoverageSummary, RosterDateNav, StaffingOverride, useStaffingTargets } from "../../components/RosterControls";
+import { isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateSpan, shiftRosterDate, type RosterShift } from "../../lib/rosterCalendar";
+import { readRosterRows } from "../../lib/rosterRows";
 
 type ShiftStatus =
   | "SCHEDULED"
@@ -128,25 +129,9 @@ function minutesBetween(aISO: string | null | undefined, bISO: string | null | u
   return Math.max(0, Math.round((b - a) / 60000));
 }
 
-function addDays(dateStr: string, days: number) {
-  const d = new Date(`${dateStr}T00:00:00`);
-  d.setDate(d.getDate() + days);
-  return d.toISOString();
-}
-
-function buildRange(fromDate: string, toDate: string): Range {
-  const startISO = new Date(`${fromDate}T00:00:00`).toISOString();
-  const endISO = addDays(toDate, 1);
-  return { startISO, endISO };
-}
-
 function localDateISOFromAny(iso?: string | null) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  const instant = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(instant) ? melbourneDate(instant) : "";
 }
 
 function isClockInsideSelectedLocalDates(clock: TimeClock, fromDate: string, toDate: string) {
@@ -156,11 +141,6 @@ function isClockInsideSelectedLocalDates(clock: TimeClock, fromDate: string, toD
   return localISO >= fromDate && localISO <= toDate;
 }
 
-function todayDateInputValue() {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
 
 function toISODate(d: Date) {
   const yyyy = d.getFullYear();
@@ -179,12 +159,6 @@ function toLocalInputValue(iso: string | null | undefined) {
   )}`;
 }
 
-function buildISOFromDateAndTime(dateISO: string, hhmm: string) {
-  const [hh, mm] = (hhmm || "00:00").split(":").map((x) => Number(x));
-  const d = new Date(`${dateISO}T00:00:00`);
-  d.setHours(hh, mm, 0, 0);
-  return d.toISOString();
-}
 
 function easterSunday(year: number) {
   const a = year % 19;
@@ -462,8 +436,8 @@ export default function ClockAdjustmentPage() {
 
   const isManagerOrOwner = viewerRole === "OWNER" || viewerRole === "MANAGER";
 
-  const [fromDate, setFromDate] = useState<string>(todayDateInputValue());
-  const [toDate, setToDate] = useState<string>(todayDateInputValue());
+  const [fromDate, setFromDate] = useState(() => melbourneDate());
+  const [toDate, setToDate] = useState(() => melbourneDate());
   const [selectedStaffId, setSelectedStaffId] = useState<string>("ALL");
 
   const [loading, setLoading] = useState(false);
@@ -479,13 +453,40 @@ export default function ClockAdjustmentPage() {
   const [editOut, setEditOut] = useState<Record<number, string>>({});
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [createStaffId, setCreateStaffId] = useState<string>("");
-  const [createDate, setCreateDate] = useState<string>(todayDateInputValue());
-  const [createStartTime, setCreateStartTime] = useState<string>("17:00");
-  const [createEndTime, setCreateEndTime] = useState<string>("21:00");
+  const [coverShift, setCoverShift] = useState<Shift | null>(null);
+  const [coverage, setCoverage] = useState<{ date: string; rows: RosterShift[] | null }>();
+  const requestId = useRef(0);
+  const staffing = useStaffingTargets(STORE_ID);
+  const [staffingDirty, setStaffingDirty] = useState(false);
+  const [staffingRevision, setStaffingRevision] = useState(0);
 
   const [coverStaffByShift, setCoverStaffByShift] = useState<Record<number, string>>({});
   const [coverNoteByShift, setCoverNoteByShift] = useState<Record<number, string>>({});
+
+  const hasEdits = staffingDirty || [editIn, editOut, coverStaffByShift, coverNoteByShift].some(values => Object.keys(values).length > 0);
+  const leaving = useRef(false);
+  function allowLeaving() {
+    return !hasEdits || window.confirm("有未保存的修改。继续将放弃这些修改。取消可返回保存。");
+  }
+  function clearEdits() {
+    setEditIn({}); setEditOut({}); setCoverStaffByShift({}); setCoverNoteByShift({});
+    if (staffingDirty) { setStaffingDirty(false); setStaffingRevision(value => value + 1); }
+  }
+  function pickDates(start: string, end = shiftRosterDate(start, rosterDateSpan(fromDate, toDate))) {
+    if (start > end || (start === fromDate && end === toDate) || !allowLeaving()) return;
+    clearEdits();
+    setFromDate(start);
+    setToDate(end);
+  }
+  useEffect(() => {
+    const date = new URLSearchParams(window.location.search).get("date");
+    if (isRosterDate(date)) { setFromDate(date); setToDate(date); }
+  }, []);
+  useEffect(() => {
+    function protect(event: BeforeUnloadEvent) { if (hasEdits && !leaving.current) event.preventDefault(); }
+    window.addEventListener("beforeunload", protect);
+    return () => window.removeEventListener("beforeunload", protect);
+  }, [hasEdits]);
 
   async function loadPermission() {
     setAuthLoading(true);
@@ -571,19 +572,20 @@ export default function ClockAdjustmentPage() {
     return true;
   }
 
-  async function fetchData() {
+  async function fetchData(successMessage = "") {
     if (!isManagerOrOwner) return;
-
+    const id = ++requestId.current;
     setLoading(true);
     setMsg("");
 
     try {
-      const { startISO, endISO } = buildRange(fromDate, toDate);
+      const { startISO, endISO } = rosterBounds(fromDate, toDate);
+      const coverageRange = rosterBounds(fromDate, fromDate);
 
       const clockWindowStart = new Date(new Date(startISO).getTime() - 6 * 60 * 60 * 1000).toISOString();
       const clockWindowEnd = new Date(new Date(endISO).getTime() + 6 * 60 * 60 * 1000).toISOString();
 
-      const [shiftRes, clockRes, profileRes, rateRes, leaveRes] = await Promise.all([
+      const [shiftRes, clockRes, profileRes, rateRes, leaveRes, coverageRows] = await Promise.all([
         supabase
           .from("shifts")
           .select("*")
@@ -615,8 +617,11 @@ export default function ClockAdjustmentPage() {
           .lt("start_at", endISO)
           .gt("end_at", startISO)
           .order("start_at", { ascending: true }),
+        readRosterRows(supabase, STORE_ID, coverageRange.startISO, coverageRange.endISO).catch(() => null),
       ]);
 
+      if (id !== requestId.current) return;
+      setCoverage({ date: fromDate, rows: coverageRows });
       if (shiftRes.error) return setMsg("Error fetching shifts: " + shiftRes.error.message);
       if (clockRes.error) return setMsg("Error fetching time_clock: " + clockRes.error.message);
       if (profileRes.error) return setMsg("Error fetching profiles: " + profileRes.error.message);
@@ -628,17 +633,23 @@ export default function ClockAdjustmentPage() {
       setProfiles((profileRes.data ?? []) as any);
       setPayRates((rateRes.data ?? []) as any);
       setLeaveRows((leaveRes.data ?? []) as any);
+      if (successMessage) setMsg(successMessage);
     } catch (e: any) {
-      setMsg("Error: " + (e?.message ?? String(e)));
+      if (id === requestId.current) setMsg("Error: " + (e?.message ?? String(e)));
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }
 
   useEffect(() => {
     if (!authLoading && isManagerOrOwner) fetchData();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authLoading, viewerRole]);
+  }, [authLoading, viewerRole, fromDate, toDate]);
+  useEffect(() => {
+    if (loading || !shifts.length) return;
+    const target = window.location.hash.slice(1);
+    if (/^shift-\d+$/.test(target)) document.getElementById(target)?.scrollIntoView({ block: "center" });
+  }, [loading, shifts]);
 
   function findClockForShift(shift: Shift) {
     const byId = clocks.find((c) => c.shift_id === shift.id);
@@ -877,8 +888,9 @@ export default function ClockAdjustmentPage() {
         return;
       }
 
-      setMsg("Adjustment saved.");
-      await fetchData();
+      setEditIn(previous => { const next = { ...previous }; delete next[clockId]; return next; });
+      setEditOut(previous => { const next = { ...previous }; delete next[clockId]; return next; });
+      await fetchData("调整已保存。");
     } finally {
       setLoading(false);
     }
@@ -902,8 +914,8 @@ export default function ClockAdjustmentPage() {
         return;
       }
 
-      setEditIn((p) => ({ ...p, [clockId]: "" }));
-      setEditOut((p) => ({ ...p, [clockId]: "" }));
+      setEditIn(previous => { const next = { ...previous }; delete next[clockId]; return next; });
+      setEditOut(previous => { const next = { ...previous }; delete next[clockId]; return next; });
 
       setMsg("Adjustment cleared.");
       await fetchData();
@@ -1031,63 +1043,6 @@ export default function ClockAdjustmentPage() {
     setEditOut((p) => ({ ...p, [clockId]: toLocal(outVal) }));
   }
 
-  async function createShiftNow() {
-    setLoading(true);
-    setMsg("");
-
-    try {
-      if (!createStaffId) {
-        setMsg("Please select staff.");
-        return;
-      }
-      if (!createDate || !createStartTime || !createEndTime) {
-        setMsg("Please fill date, start and end time.");
-        return;
-      }
-
-      if (!(await confirmStaffStillActive(createStaffId))) return;
-
-      const startISO = buildISOFromDateAndTime(createDate, createStartTime);
-      let endISO = buildISOFromDateAndTime(createDate, createEndTime);
-
-      if (new Date(endISO).getTime() <= new Date(startISO).getTime()) {
-        const end = new Date(endISO);
-        end.setDate(end.getDate() + 1);
-        endISO = end.toISOString();
-      }
-
-      const hourlyRate = await getHourlyRateForShift(createStaffId, startISO);
-
-      const payload: any = {
-        store_id: STORE_ID,
-        staff_id: createStaffId,
-        shift_start: startISO,
-        shift_end: endISO,
-        break_minutes: 0,
-        hourly_rate: hourlyRate,
-        shift_status: "SCHEDULED",
-        created_by: viewerId,
-      };
-
-      const { error } = await supabase.from("shifts").insert(payload);
-      if (error) {
-        setMsg("Create shift failed: " + error.message);
-        return;
-      }
-
-      setMsg("Shift created.");
-      setCreateOpen(false);
-      setCreateStaffId("");
-      setCreateDate(todayDateInputValue());
-      setCreateStartTime("17:00");
-      setCreateEndTime("21:00");
-      await fetchData();
-    } catch (e: any) {
-      setMsg("Create shift failed: " + (e?.message ?? "Unknown error"));
-    } finally {
-      setLoading(false);
-    }
-  }
 
 
   function hasOwnRosterOverlap(staffId: string, startISO: string, endISO: string, ignoreShiftId?: number | null) {
@@ -1653,7 +1608,9 @@ export default function ClockAdjustmentPage() {
               </div>
             </div>
 
-            <div>{actionButton("← Back to Home", () => (window.location.href = "/staff/home"))}</div>
+            <div>{actionButton("← 返回首页", () => {
+              if (allowLeaving()) { leaving.current = true; window.location.href = "/staff/home"; }
+            })}</div>
           </div>
         </div>
 
@@ -1678,54 +1635,54 @@ export default function ClockAdjustmentPage() {
             }}
           >
             <div>
-              <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Filters</h2>
+              <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>查看排班</h2>
               <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-                Select a date range and optional staff filter, then apply.
+                班次按 Melbourne 日期显示。更改日期会保留员工筛选。
               </div>
             </div>
 
-            <div>{actionButton("＋ Create Shift", () => setCreateOpen(true), { primary: true, disabled: loading })}</div>
+            <div>{actionButton("＋ 添加班次", () => setCreateOpen(true), { primary: true, disabled: loading })}</div>
           </div>
 
+          <RosterDateNav date={fromDate} end={toDate} disabled={loading}
+            onShift={days => pickDates(shiftRosterDate(fromDate, days))}
+            onPick={date => pickDates(date)}
+            onToday={() => pickDates(melbourneDate())} />
           <div
             style={{
               display: "flex",
               gap: 14,
               alignItems: "end",
               flexWrap: "wrap",
+              marginTop: 10,
             }}
           >
             <div>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>From</div>
+              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>查看到（含当天）</div>
               <input
-                type="date"
-                value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
-                disabled={loading}
-                style={inputStyle(170)}
-              />
-            </div>
-
-            <div>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>To (inclusive)</div>
-              <input
+                aria-label="查看到"
                 type="date"
                 value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
+                min={fromDate}
+                onChange={(e) => { if (isRosterDate(e.target.value)) pickDates(fromDate, e.target.value); }}
                 disabled={loading}
                 style={inputStyle(170)}
               />
             </div>
 
             <div style={{ minWidth: 150 }}>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>Staff</div>
+              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>员工筛选</div>
               <select
+                aria-label="员工筛选"
                 value={selectedStaffId}
-                onChange={(e) => setSelectedStaffId(e.target.value)}
+                onChange={(e) => { if (allowLeaving()) { clearEdits(); setSelectedStaffId(e.target.value); } }}
                 disabled={loading}
                 style={inputStyle("100%")}
               >
-                <option value="ALL">All staff</option>
+                <option value="ALL">全部员工</option>
+                {selectedStaffId !== "ALL" && !periodStaffOptions.some(s => s.id === selectedStaffId) && (
+                  <option value={selectedStaffId}>所选员工（本期没有记录）</option>
+                )}
                 {periodStaffOptions.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}{s.isActive ? "" : " (INACTIVE)"}
@@ -1734,106 +1691,28 @@ export default function ClockAdjustmentPage() {
               </select>
             </div>
 
-            {actionButton("Apply", fetchData, { primary: true, disabled: loading })}
-            {actionButton(
-              "Reset",
-              () => {
-                const t = todayDateInputValue();
-                setFromDate(t);
-                setToDate(t);
-                setSelectedStaffId("ALL");
-              },
-              { disabled: loading }
-            )}
+            {actionButton("刷新", () => { if (allowLeaving()) { clearEdits(); void fetchData(); } }, { disabled: loading })}
 
             {loading && <span style={{ color: MUTED, fontWeight: 700 }}>Loading...</span>}
           </div>
+          <div style={{ marginTop: 12 }}>
+            <p>首日排班覆盖 · 全部员工（不按打卡或筛选计算）</p>
+            {coverage?.date === fromDate && coverage.rows
+              ? <CoverageSummary date={fromDate} rows={coverage.rows} target={staffing.targets[fromDate]} />
+              : <p role="status">{loading ? "正在读取排班…" : "暂时无法读取排班覆盖。"}</p>}
+            <StaffingOverride key={`${fromDate}:${staffingRevision}`} date={fromDate} target={staffing.targets[fromDate]}
+              onSave={value => staffing.save(fromDate, value)} onDirtyChange={setStaffingDirty} />
+          </div>
         </div>
 
-        {createOpen && (
-          <div
-            style={{
-              border: `1px solid ${BORDER}`,
-              borderRadius: 18,
-              background: CARD_BG,
-              padding: 18,
-              marginBottom: 16,
-              boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-            }}
-          >
-            <div style={{ marginBottom: 14 }}>
-              <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Create Shift</h2>
-              <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-                Use this when someone comes in to cover a shift but was not rostered.
-              </div>
-            </div>
-
-            <div style={{ display: "flex", gap: 14, alignItems: "end", flexWrap: "wrap" }}>
-              <div style={{ minWidth: 150 }}>
-                <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>Staff</div>
-                <select
-                  value={createStaffId}
-                  onChange={(e) => setCreateStaffId(e.target.value)}
-                  style={inputStyle("100%")}
-                  disabled={loading}
-                >
-                  <option value="">Select staff</option>
-                  {activeStaffOptions.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>Date</div>
-                <input
-                  type="date"
-                  value={createDate}
-                  onChange={(e) => setCreateDate(e.target.value)}
-                  style={inputStyle(160)}
-                  disabled={loading}
-                />
-              </div>
-
-              <div>
-                <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>Start</div>
-                <input
-                  type="time"
-                  value={createStartTime}
-                  onChange={(e) => setCreateStartTime(e.target.value)}
-                  style={inputStyle(120)}
-                  disabled={loading}
-                />
-              </div>
-
-              <div>
-                <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>End</div>
-                <input
-                  type="time"
-                  value={createEndTime}
-                  onChange={(e) => setCreateEndTime(e.target.value)}
-                  style={inputStyle(120)}
-                  disabled={loading}
-                />
-              </div>
-
-              {actionButton("Save Shift", createShiftNow, { primary: true, disabled: loading })}
-              {actionButton(
-                "Cancel",
-                () => {
-                  setCreateOpen(false);
-                  setCreateStaffId("");
-                  setCreateDate(todayDateInputValue());
-                  setCreateStartTime("17:00");
-                  setCreateEndTime("21:00");
-                },
-                { disabled: loading }
-              )}
-            </div>
-          </div>
-        )}
+        {createOpen && <CreateRosterShift source="clock" date={fromDate} staff={activeStaffOptions}
+          initialStaff={activeStaffOptions.some(person => person.id === selectedStaffId) ? selectedStaffId : undefined}
+          onClose={() => setCreateOpen(false)} onSaved={fetchData} />}
+        {coverShift && <CreateRosterShift source="clock" date={melbourneDate(Date.parse(coverShift.shift_start))}
+          staff={activeStaffOptions.filter(person => person.id !== coverShift.staff_id)}
+          cover={{ id: coverShift.id, staffName: staffLabel(coverShift.staff_id),
+            start: melbourneTime(Date.parse(coverShift.shift_start)), end: melbourneTime(Date.parse(coverShift.shift_end)) }}
+          onClose={() => setCoverShift(null)} onSaved={fetchData} />}
 
         {msg && (
           <div
@@ -2033,6 +1912,7 @@ export default function ClockAdjustmentPage() {
                   return (
                     <tr
                       key={shift.id}
+                      id={`shift-${shift.id}`}
                       style={{
                         background: getRowBackground(r.alerts, shift.shift_status),
                       }}
@@ -2294,6 +2174,8 @@ export default function ClockAdjustmentPage() {
                                 disabled: loading || !getDefaultCoverStaffId(shift, r.coverClock),
                               })
                             : null}
+                          {!shift.parent_shift_id && ["SCHEDULED", "COVERED"].includes(normalizeShiftStatus(shift.shift_status)) &&
+                            actionButton("部分替班", () => setCoverShift(shift), { disabled: loading })}
 
                           {actionButton("Delete shift", () => deleteShift(shift.id), {
                             danger: true,
