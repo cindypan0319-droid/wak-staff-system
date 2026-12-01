@@ -11,10 +11,10 @@ const dateFormatter = new Intl.DateTimeFormat("en-CA", {
 const timeFormatter = new Intl.DateTimeFormat("en-GB", {
   timeZone: ROSTER_TZ, hourCycle: "h23", hour: "2-digit", minute: "2-digit",
 });
-const labelFormatter = new Intl.DateTimeFormat("zh-CN", {
+const labelFormatter = new Intl.DateTimeFormat("en-AU", {
   timeZone: "UTC", year: "numeric", month: "long", day: "numeric", weekday: "long",
 });
-const shortWeekdayFormatter = new Intl.DateTimeFormat("zh-CN", { timeZone: "UTC", weekday: "short" });
+const shortWeekdayFormatter = new Intl.DateTimeFormat("en-AU", { timeZone: "UTC", weekday: "short" });
 
 export function melbourneDate(d: Date | number = new Date()) {
   const parts = Object.fromEntries(dateFormatter.formatToParts(d).map(({ type, value }) => [type, value]));
@@ -34,6 +34,14 @@ export function shiftRosterDate(date: string, days: number) {
 export function rosterWeekday(date: string) { return new Date(date).getUTCDay(); }
 export function rosterWeekStart(date: string) { return shiftRosterDate(date, -((rosterWeekday(date) + 3) % 7)); }
 export function rosterDateSpan(from: string, to: string) { return (Date.parse(to) - Date.parse(from)) / 86400000; }
+export type ClockDateMode = "day" | "week" | "custom";
+export function clockDates(date: string, mode: ClockDateMode, end = date) {
+  if (mode === "week") {
+    const start = rosterWeekStart(date);
+    return { start, end: shiftRosterDate(start, 6) };
+  }
+  return { start: date, end: mode === "custom" ? end : date };
+}
 export function rosterInstant(date: string, time: string) {
   if (!isRosterDate(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return null;
   const wall = Date.parse(`${date}T${time}:00Z`);
@@ -64,7 +72,7 @@ export type RosterShift = {
   shift_status?: string | null;
   parent_shift_id?: number | null;
 };
-export type StaffingTarget = { day: number; night: number };
+export type StaffingTarget = { day: number | null; night: number | null };
 type WorkInterval = { shift: RosterShift; start: number; end: number };
 function active(shift: RosterShift) {
   return ["SCHEDULED", "WORKED"].includes((shift.shift_status ?? "SCHEDULED").toUpperCase());
@@ -126,6 +134,6 @@ export function staffingCoverage(date: string, shifts: RosterShift[], targets = 
       else slices.push({ start: left, end: right, count });
     }
     return { label, needed, min: Math.min(...slices.map(i => i.count)), max: Math.max(...slices.map(i => i.count)),
-      exceptions: slices.filter(i => i.count !== needed) };
+      exceptions: needed === null ? [] : slices.filter(i => i.count !== needed) };
   });
 }

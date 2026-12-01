@@ -462,13 +462,13 @@ export default function StaffHomePage() {
             >
               <CardButton
                 title="Clock Adjustment"
-                desc="Adjust shifts"
+                desc="Review clocks and record actual attendance"
                 href="/manager/clock-adjustment"
               />
 
               <CardButton
-                title="Roster (Week)"
-                desc="Weekly roster view and edit"
+                title="Roster"
+                desc="Plan shifts and check coverage"
                 href="/manager/roster-week"
               />
 

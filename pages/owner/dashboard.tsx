@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/router";
 import { supabase } from "../../lib/supabaseClient";
+import { loadManualWork, manualPay, manualReplacesRoster } from "../../lib/manualWork";
+import { melbourneDate } from "../../lib/rosterCalendar";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
 import {
   LineChart,
@@ -268,7 +270,7 @@ export default function OwnerDashboard() {
     const clockWindowStart = new Date(new Date(startISO).getTime() - 6 * 60 * 60 * 1000).toISOString();
     const clockWindowEnd = new Date(new Date(endISO).getTime() + 6 * 60 * 60 * 1000).toISOString();
 
-    const [clockRes, payRes, profileRes] = await Promise.all([
+    const [clockRes, payRes, profileRes, manual] = await Promise.all([
       supabase
         .from("time_clock")
         .select("id, shift_id, staff_id, clock_in_at, clock_out_at, adjusted_clock_in_at, adjusted_clock_out_at")
@@ -282,6 +284,7 @@ export default function OwnerDashboard() {
       supabase
         .from("profiles")
         .select("id, full_name"),
+      loadManualWork(supabase, "MOOROOLBARK", startDate, endDate).catch(() => null),
     ]);
 
     if (clockRes.error) console.error("payroll clock error:", clockRes.error);
@@ -354,8 +357,11 @@ export default function OwnerDashboard() {
       return adjWorkMin ?? rawWorkMin ?? rosterWorkMin ?? 0;
     }
 
-    const detailed = (shiftRows || []).map((shift: any) => {
+    const added = manualPay(manual ?? [], clocks);
+    const detailed = (shiftRows || []).flatMap((shift: any) => {
       const clock = findClockForShift(shift);
+      const actual = clock && ((clock.clock_in_at && clock.clock_out_at) || (clock.adjusted_clock_in_at && clock.adjusted_clock_out_at));
+      if (!actual && added.some(record => manualReplacesRoster(record.row, shift))) return [];
       const mins = getPayrollMinutes(shift, clock);
       const hours = round2(mins / 60);
       const dayType = getDayTypeByISO(shift.shift_start);
@@ -368,14 +374,18 @@ export default function OwnerDashboard() {
       const pay = round2(hours * rate);
       const date = String(shift.shift_start).slice(0, 10);
 
-      return {
+      return [{
         staff_id: shift.staff_id,
         staff_name: nameMap[shift.staff_id] || shift.staff_id,
         date,
         shift_start: shift.shift_start,
         pay,
         hours,
-      };
+      }];
+    });
+    for (const { row, pay, hours } of added) detailed.push({
+      staff_id: row.staff_id, staff_name: nameMap[row.staff_id] || row.staff_id,
+      date: melbourneDate(Date.parse(row.actual_start_at)), shift_start: row.actual_start_at, pay, hours,
     });
 
     setPayrollRows(detailed);

@@ -1,2215 +1,335 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import Head from "next/head";
 import { supabase } from "../../lib/supabaseClient";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
-import { CreateRosterShift, CoverageSummary, RosterDateNav, StaffingOverride, useStaffingTargets } from "../../components/RosterControls";
-import { isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateSpan, shiftRosterDate, type RosterShift } from "../../lib/rosterCalendar";
-import { readRosterRows } from "../../lib/rosterRows";
-
-type ShiftStatus =
-  | "SCHEDULED"
-  | "WORKED"
-  | "ABSENT"
-  | "SICK"
-  | "CANCELLED"
-  | "COVERED";
+import { clockDates, isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterInstant, shiftRosterDate, type ClockDateMode } from "../../lib/rosterCalendar";
+import { workRangesOverlap } from "../../lib/rosterAvailability";
+import { changeManualWork, hasClockConflict, loadManualWork, manualPay, type ManualWork } from "../../lib/manualWork";
+import ManualWorkDialog from "../../components/ManualWorkDialog";
+import styles from "../../components/RosterControls.module.css";
 
 type Shift = {
-  id: number;
-  store_id?: string | null;
-  staff_id: string;
-  shift_start: string;
-  shift_end: string;
-  break_minutes?: number | null;
-  hourly_rate?: number | null;
-  shift_status?: ShiftStatus | null;
-  shift_status_note?: string | null;
-  shift_status_updated_by?: string | null;
-  shift_status_updated_at?: string | null;
-  covered_by_staff_id?: string | null;
-  parent_shift_id?: number | null;
-  cover_note?: string | null;
+  id: number; staff_id: string; shift_start: string; shift_end: string; shift_status: string | null;
+  parent_shift_id: number | null; covered_by_staff_id: string | null; cover_note: string | null;
+  break_minutes: number | null; hourly_rate: number | null;
 };
-
-type TimeClock = {
-  id: number;
-  shift_id: number | null;
-  staff_id: string;
-  clock_in_at: string | null;
-  clock_out_at: string | null;
-  adjusted_clock_in_at?: string | null;
-  adjusted_clock_out_at?: string | null;
-  adjusted_reason?: string | null;
-  adjusted_by?: string | null;
-  adjusted_at?: string | null;
+type Clock = {
+  id: number; staff_id: string; shift_id: number | null; clock_in_at: string | null; clock_out_at: string | null;
+  adjusted_clock_in_at: string | null; adjusted_clock_out_at: string | null; adjusted_by: string | null; adjusted_at: string | null;
+  device_tag: string | null;
 };
+type Person = { id: string; full_name: string | null; preferred_name: string | null; is_active: boolean | null };
+type Data = { shifts: Shift[]; clocks: Clock[]; manual: ManualWork[] | null; people: Person[]; storeStaff: string[]; forRange: string };
 
-type Profile = {
-  id: string;
-  full_name: string | null;
-  preferred_name?: string | null;
-  role?: string | null;
-  is_active?: boolean | null;
-};
+const store = "MOOROOLBARK";
+const MONEY = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD" });
+const dateTime = new Intl.DateTimeFormat("en-AU", { dateStyle: "medium", timeStyle: "short", timeZone: "Australia/Melbourne" });
+const showTime = (iso: string | null | undefined) => iso ? dateTime.format(Date.parse(iso)) : "—";
+const inputTime = (iso: string | null) => iso ? `${melbourneDate(Date.parse(iso))}T${melbourneTime(Date.parse(iso))}` : "";
+const round2 = (value: number) => Math.round(value * 100) / 100;
 
-type StaffPayRate = {
-  staff_id: string;
-  weekday_rate: number | null;
-  saturday_rate: number | null;
-  sunday_rate: number | null;
-  holiday_rate: number | null;
-};
-
-type LeaveRecord = {
-  id: number;
-  staff_id: string;
-  start_at: string;
-  end_at: string;
-  reason: string | null;
-};
-
-type PayClass =
-  | "WEEKDAY"
-  | "SATURDAY"
-  | "SUNDAY"
-  | "PUBLIC_HOLIDAY"
-  | "SICK_LEAVE"
-  | "ANNUAL_LEAVE"
-  | "ABSENT"
-  | "CANCELLED"
-  | "COVERED";
-
-const STORE_ID = "MOOROOLBARK";
-
-const WAK_BLUE = "#1E5A9E";
-const WAK_RED = "#ED1C24";
-const WAK_BG = "#F5F6F8";
-const CARD_BG = "#FFFFFF";
-const BORDER = "#E5E7EB";
-const GRID = "#F1F3F5";
-const TEXT = "#111827";
-const MUTED = "#6B7280";
-
-function fmtAU(iso: string | null | undefined) {
-  if (!iso) return "-";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso);
-
-  const date = d.toLocaleDateString("en-AU", {
-    timeZone: "Australia/Melbourne",
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-  });
-
-  const time = d.toLocaleTimeString("en-AU", {
-    timeZone: "Australia/Melbourne",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-
-  return `${date}, ${time}`;
-}
-
-function money(n: number | null | undefined) {
-  if (n === null || n === undefined || Number.isNaN(n)) return "-";
-  return n.toLocaleString("en-AU", { style: "currency", currency: "AUD" });
-}
-
-function round2(n: number) {
-  return Math.round(n * 100) / 100;
-}
-
-function minutesBetween(aISO: string | null | undefined, bISO: string | null | undefined) {
-  if (!aISO || !bISO) return null;
-  const a = new Date(aISO).getTime();
-  const b = new Date(bISO).getTime();
-  if (Number.isNaN(a) || Number.isNaN(b)) return null;
-  return Math.max(0, Math.round((b - a) / 60000));
-}
-
-function localDateISOFromAny(iso?: string | null) {
-  const instant = iso ? Date.parse(iso) : NaN;
-  return Number.isFinite(instant) ? melbourneDate(instant) : "";
-}
-
-function isClockInsideSelectedLocalDates(clock: TimeClock, fromDate: string, toDate: string) {
-  const basis = clock.clock_in_at ?? clock.adjusted_clock_in_at ?? clock.clock_out_at ?? null;
-  if (!basis) return false;
-  const localISO = localDateISOFromAny(basis);
-  return localISO >= fromDate && localISO <= toDate;
-}
-
-
-function toISODate(d: Date) {
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-}
-
-function toLocalInputValue(iso: string | null | undefined) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
-    d.getMinutes()
-  )}`;
-}
-
-
-function easterSunday(year: number) {
-  const a = year % 19;
-  const b = Math.floor(year / 100);
-  const c = year % 100;
-  const d = Math.floor(b / 4);
-  const e = b % 4;
-  const f = Math.floor((b + 8) / 25);
-  const g = Math.floor((b - f + 1) / 3);
-  const h = (19 * a + b - d - g + 15) % 30;
-  const i = Math.floor(c / 4);
-  const k = c % 4;
-  const l = (32 + 2 * e + 2 * i - h - k) % 7;
-  const m = Math.floor((a + 11 * h + 22 * l) / 451);
-  const month = Math.floor((h + l - 7 * m + 114) / 31);
-  const day = ((h + l - 7 * m + 114) % 31) + 1;
-  return new Date(year, month - 1, day);
-}
-
-function nthWeekdayOfMonth(year: number, month0: number, weekday: number, nth: number) {
-  const d = new Date(year, month0, 1);
-  const diff = (weekday - d.getDay() + 7) % 7;
-  d.setDate(1 + diff + (nth - 1) * 7);
-  return d;
-}
-
-function firstWeekdayOfMonth(year: number, month0: number, weekday: number) {
-  return nthWeekdayOfMonth(year, month0, weekday, 1);
-}
-
-function addDaysDate(d: Date, days: number) {
-  const x = new Date(d);
-  x.setDate(x.getDate() + days);
-  return x;
-}
-
-function victoriaPublicHolidays(year: number) {
-  const easter = easterSunday(year);
-  const holidays: { date: string; label: string }[] = [];
-
-  holidays.push({ date: toISODate(new Date(year, 0, 1)), label: "New Year's Day" });
-  holidays.push({ date: toISODate(new Date(year, 0, 26)), label: "Australia Day" });
-  holidays.push({ date: toISODate(nthWeekdayOfMonth(year, 2, 1, 2)), label: "Labour Day" });
-  holidays.push({ date: toISODate(addDaysDate(easter, -2)), label: "Good Friday" });
-  holidays.push({ date: toISODate(addDaysDate(easter, -1)), label: "Saturday before Easter Sunday" });
-  holidays.push({ date: toISODate(easter), label: "Easter Sunday" });
-  holidays.push({ date: toISODate(addDaysDate(easter, 1)), label: "Easter Monday" });
-  holidays.push({ date: toISODate(new Date(year, 3, 25)), label: "ANZAC Day" });
-  holidays.push({ date: toISODate(nthWeekdayOfMonth(year, 5, 1, 2)), label: "King's Birthday" });
-  holidays.push({ date: toISODate(firstWeekdayOfMonth(year, 10, 2)), label: "Melbourne Cup" });
-  holidays.push({ date: toISODate(new Date(year, 11, 25)), label: "Christmas Day" });
-  holidays.push({ date: toISODate(new Date(year, 11, 26)), label: "Boxing Day" });
-
-  const aflGrandFinalEveOverrides: Record<number, string> = {
-    2025: "2025-09-26",
-    // 2026: "2026-09-25",
-  };
-
-  if (aflGrandFinalEveOverrides[year]) {
-    holidays.push({
-      date: aflGrandFinalEveOverrides[year],
-      label: "Friday before AFL Grand Final",
-    });
+async function readPages<T>(query: (start: number, end: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>) {
+  const rows: T[] = [];
+  for (let offset = 0; ; offset += 500) {
+    const { data, error } = await query(offset, offset + 499);
+    if (error) throw new Error(error.message);
+    rows.push(...(data ?? []));
+    if (!data || data.length < 500) return rows;
   }
-
-  return holidays.sort((a, b) => a.date.localeCompare(b.date));
 }
-
-function isVictoriaPublicHolidayISO(dateISO: string) {
-  const d = new Date(dateISO);
-  const list = victoriaPublicHolidays(d.getFullYear());
-  const dayOnly = toISODate(d);
-  return list.some((h) => h.date === dayOnly);
-}
-
-function getDayTypeByISO(iso: string): "WEEKDAY" | "SATURDAY" | "SUNDAY" {
-  const d = new Date(iso);
-  const day = d.getDay();
-  if (day === 0) return "SUNDAY";
-  if (day === 6) return "SATURDAY";
-  return "WEEKDAY";
-}
-
-function normalizeShiftStatus(v: any): ShiftStatus {
-  const s = String(v ?? "SCHEDULED").toUpperCase();
-  if (s === "WORKED" || s === "ABSENT" || s === "SICK" || s === "CANCELLED" || s === "COVERED") {
-    return s as ShiftStatus;
-  }
-  return "SCHEDULED";
-}
-
-function overlaps(aStartISO: string, aEndISO: string, bStartISO: string, bEndISO: string) {
-  const aStart = new Date(aStartISO).getTime();
-  const aEnd = new Date(aEndISO).getTime();
-  const bStart = new Date(bStartISO).getTime();
-  const bEnd = new Date(bEndISO).getTime();
-  return aStart < bEnd && bStart < aEnd;
-}
-
-function isNoPayStatus(status: ShiftStatus | null | undefined) {
-  return status === "ABSENT" || status === "SICK" || status === "CANCELLED" || status === "COVERED";
-}
-
-function getLeaveCategory(reason: string | null): "ANNUAL_LEAVE" | "SICK_LEAVE" | null {
-  const text = (reason ?? "").toLowerCase();
-  if (text.includes("annual leave")) return "ANNUAL_LEAVE";
-  if (text.includes("sick leave")) return "SICK_LEAVE";
-  return null;
-}
-
-function actionButton(
-  label: string,
-  onClick: () => void,
-  options?: { primary?: boolean; danger?: boolean; disabled?: boolean }
-) {
-  const primary = options?.primary;
-  const danger = options?.danger;
-  const disabled = options?.disabled;
-
-  let bg = "#fff";
-  let borderColor = "#D1D5DB";
-  let textColor = TEXT;
-
-  if (primary) {
-    bg = "#EEF5FF";
-    borderColor = "#C8DBF7";
-    textColor = WAK_BLUE;
-  }
-
-  if (danger) {
-    bg = "#FFF5F5";
-    borderColor = "#F3CDCD";
-    textColor = "#9A3E3E";
-  }
-
-  if (disabled) {
-    bg = "#F3F4F6";
-    borderColor = "#E5E7EB";
-    textColor = "#9CA3AF";
-  }
-
-  return (
-    <button
-      onClick={onClick}
-      disabled={disabled}
-      style={{
-        padding: "6px 10px",
-        minHeight: 32,
-        borderRadius: 8,
-        border: `1px solid ${borderColor}`,
-        background: bg,
-        color: textColor,
-        fontWeight: 700,
-        fontSize: 12,
-        cursor: disabled ? "not-allowed" : "pointer",
-        whiteSpace: "nowrap",
-      }}
-    >
-      {label}
-    </button>
-  );
-}
-
-function infoCard(label: string, value: string, color?: string) {
-  return (
-    <div
-      style={{
-        padding: "8px 10px",
-        borderRadius: 10,
-        background: "#F9FAFB",
-        border: `1px solid ${BORDER}`,
-        minWidth: 80,
-      }}
-    >
-      <div style={{ fontSize: 12, color: MUTED }}>{label}</div>
-      <div style={{ fontWeight: 800, fontSize: 16, color: color || TEXT }}>{value}</div>
-    </div>
-  );
-}
-
-function badge(
-  label: string,
-  options?: { kind?: "blue" | "green" | "yellow" | "gray" | "red" | "purple" }
-) {
-  const kind = options?.kind ?? "gray";
-
-  const styles: Record<string, { bg: string; color: string }> = {
-    blue: { bg: "#EEF5FF", color: "#2D5F93" },
-    green: { bg: "#EDF7EF", color: "#2E6B3C" },
-    yellow: { bg: "#FFF8EA", color: "#8A6B22" },
-    gray: { bg: "#F3F4F6", color: "#4B5563" },
-    red: { bg: "#FFF1F1", color: "#9B4A4A" },
-    purple: { bg: "#F5F3FF", color: "#6D4BC4" },
-  };
-
-  return (
-    <span
-      style={{
-        display: "inline-block",
-        padding: "4px 8px",
-        borderRadius: 999,
-        fontSize: 11,
-        fontWeight: 700,
-        background: styles[kind].bg,
-        color: styles[kind].color,
-      }}
-    >
-      {label}
-    </span>
-  );
-}
-
-function inputStyle(width?: number | string) {
-  return {
-    width: width ?? "100%",
-    maxWidth: "100%",
-    boxSizing: "border-box" as const,
-    padding: "6px 9px",
-    borderRadius: 8,
-    border: "1px solid #D1D5DB",
-    fontSize: 12,
-    background: "#fff",
-    color: TEXT,
-  };
-}
-
-function statusBadge(status: ShiftStatus | null | undefined) {
-  const s = normalizeShiftStatus(status);
-
-  if (s === "WORKED") return badge("WORKED", { kind: "green" });
-  if (s === "ABSENT") return badge("ABSENT", { kind: "red" });
-  if (s === "SICK") return badge("SICK", { kind: "purple" });
-  if (s === "CANCELLED") return badge("CANCELLED", { kind: "gray" });
-  if (s === "COVERED") return badge("COVERED", { kind: "yellow" });
-  return badge("SCHEDULED", { kind: "gray" });
-}
-
-function getRowBackground(
-  alerts: { label: string; kind: "red" | "yellow" | "blue" | "gray" | "purple" }[],
-  shiftStatus?: ShiftStatus | null
-) {
-  const status = normalizeShiftStatus(shiftStatus);
-
-  if (status === "ABSENT") return "#FFF6F6";
-  if (status === "SICK") return "#F8F5FF";
-  if (status === "CANCELLED") return "#FAFAFA";
-  if (status === "COVERED") return "#FFFDF5";
-
-  const labels = alerts.map((a) => a.label);
-  if (labels.includes("OPEN CLOCK")) return "#FFF6F6";
-  if (labels.includes("PUBLIC HOLIDAY")) return "#FFFDF5";
-  if (labels.includes("ANNUAL LEAVE")) return "#F8F5FF";
-  if (labels.includes("SICK LEAVE")) return "#F8F5FF";
-  if (labels.includes("POSSIBLE COVER SHIFT")) return "#F5F9FF";
-  return "#FFFFFF";
-}
-
-function payClassLabel(c: PayClass) {
-  if (c === "PUBLIC_HOLIDAY") return "Public Holiday";
-  if (c === "ANNUAL_LEAVE") return "Annual Leave";
-  if (c === "SICK_LEAVE") return "Sick Leave";
-  if (c === "SATURDAY") return "Saturday";
-  if (c === "SUNDAY") return "Sunday";
-  if (c === "WEEKDAY") return "Weekday";
-  if (c === "ABSENT") return "Absent";
-  if (c === "CANCELLED") return "Cancelled";
-  return "Covered";
+function datetimeISO(value: string) {
+  const [date, time] = value.split("T");
+  const n = rosterInstant(date, time ?? "");
+  return n === null ? null : new Date(n).toISOString();
 }
 
 export default function ClockAdjustmentPage() {
-  const [authLoading, setAuthLoading] = useState(true);
-  const [authError, setAuthError] = useState("");
-  const [viewerRole, setViewerRole] = useState<string | null>(null);
-  const [viewerId, setViewerId] = useState<string | null>(null);
-
-  const isManagerOrOwner = viewerRole === "OWNER" || viewerRole === "MANAGER";
-
-  const [fromDate, setFromDate] = useState(() => melbourneDate());
-  const [toDate, setToDate] = useState(() => melbourneDate());
-  const [selectedStaffId, setSelectedStaffId] = useState<string>("ALL");
-
+  const [viewer, setViewer] = useState<string | null>(null);
+  const [permission, setPermission] = useState("Checking access…");
+  const [range, setRange] = useState(() => ({ mode: "day" as ClockDateMode, ...clockDates(melbourneDate(), "day") }));
+  const [filter, setFilter] = useState("all");
+  const [data, setData] = useState<Data>();
   const [loading, setLoading] = useState(false);
-  const [msg, setMsg] = useState("");
-
-  const [shifts, setShifts] = useState<Shift[]>([]);
-  const [clocks, setClocks] = useState<TimeClock[]>([]);
-  const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [payRates, setPayRates] = useState<StaffPayRate[]>([]);
-  const [leaveRows, setLeaveRows] = useState<LeaveRecord[]>([]);
-
-  const [editIn, setEditIn] = useState<Record<number, string>>({});
-  const [editOut, setEditOut] = useState<Record<number, string>>({});
-
-  const [createOpen, setCreateOpen] = useState(false);
-  const [coverShift, setCoverShift] = useState<Shift | null>(null);
-  const [coverage, setCoverage] = useState<{ date: string; rows: RosterShift[] | null }>();
-  const requestId = useRef(0);
-  const staffing = useStaffingTargets(STORE_ID);
-  const [staffingDirty, setStaffingDirty] = useState(false);
-  const [staffingRevision, setStaffingRevision] = useState(0);
-
-  const [coverStaffByShift, setCoverStaffByShift] = useState<Record<number, string>>({});
-  const [coverNoteByShift, setCoverNoteByShift] = useState<Record<number, string>>({});
-
-  const hasEdits = staffingDirty || [editIn, editOut, coverStaffByShift, coverNoteByShift].some(values => Object.keys(values).length > 0);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [edits, setEdits] = useState<Record<number, { start?: string; end?: string }>>({});
+  const [manual, setManual] = useState<{ date: string; shift?: Shift }>();
+  const request = useRef(0);
+  const saving = useRef(false);
   const leaving = useRef(false);
-  function allowLeaving() {
-    return !hasEdits || window.confirm("有未保存的修改。继续将放弃这些修改。取消可返回保存。");
-  }
-  function clearEdits() {
-    setEditIn({}); setEditOut({}); setCoverStaffByShift({}); setCoverNoteByShift({});
-    if (staffingDirty) { setStaffingDirty(false); setStaffingRevision(value => value + 1); }
-  }
-  function pickDates(start: string, end = shiftRosterDate(start, rosterDateSpan(fromDate, toDate))) {
-    if (start > end || (start === fromDate && end === toDate) || !allowLeaving()) return;
-    clearEdits();
-    setFromDate(start);
-    setToDate(end);
-  }
+  const dirty = Object.keys(edits).length > 0;
+  const rangeKey = `${range.start}:${range.end}`;
+  const ready = data?.forRange === rangeKey;
+
   useEffect(() => {
     const date = new URLSearchParams(window.location.search).get("date");
-    if (isRosterDate(date)) { setFromDate(date); setToDate(date); }
+    if (isRosterDate(date)) setRange({ mode: "day", ...clockDates(date, "day") });
+    let live = true;
+    async function check() {
+      const account = await readCurrentUser();
+      if (!live) return;
+      if (account.status === "unauthenticated") { window.location.href = "/"; return; }
+      if (account.status !== "authenticated") { setPermission("Unable to check your sign-in. Reload and try again."); return; }
+      const profile = await readCurrentProfile(account.user.id);
+      if (!live) return;
+      if (profile.status === "loaded" && profile.profile.is_active === true &&
+        ["MANAGER", "OWNER"].includes(profile.profile.role ?? "")) { setViewer(account.user.id); }
+      else setPermission("Manager or Owner access is required.");
+    }
+    void check();
+    return () => { live = false; };
   }, []);
   useEffect(() => {
-    function protect(event: BeforeUnloadEvent) { if (hasEdits && !leaving.current) event.preventDefault(); }
-    window.addEventListener("beforeunload", protect);
-    return () => window.removeEventListener("beforeunload", protect);
-  }, [hasEdits]);
+    const guard = (e: BeforeUnloadEvent) => { if (dirty && !leaving.current) e.preventDefault(); };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [dirty]);
 
-  async function loadPermission() {
-    setAuthLoading(true);
-    setAuthError("");
-    const userResult = await readCurrentUser();
-    if (userResult.status === "read_error") {
-      setAuthError("Could not verify your session. Please retry.");
-      setAuthLoading(false);
-      return;
-    }
-
-    if (userResult.status === "unauthenticated") {
-      window.location.href = "/";
-      return;
-    }
-
-    setViewerId(userResult.user.id);
-
-    const profileResult = await readCurrentProfile(userResult.user.id);
-    if (profileResult.status === "read_error") {
-      setAuthError("Could not verify your role. Please retry.");
-      setAuthLoading(false);
-      return;
-    }
-
-    setViewerRole(profileResult.status === "loaded" ? profileResult.profile.role : null);
-    setAuthLoading(false);
+  function mayDiscard() { return !dirty || window.confirm("Discard your unsaved clock adjustments?"); }
+  function view(mode: ClockDateMode, date: string, end = date) {
+    if (!isRosterDate(date) || !isRosterDate(end)) return;
+    const next = clockDates(date, mode, end);
+    if (next.end < next.start) { setError("End Date must be on or after Start Date."); return; }
+    if (!mayDiscard()) return;
+    setEdits({});
+    setError("");
+    setNotice("");
+    setRange({ mode, ...next });
   }
 
-  useEffect(() => {
-    loadPermission();
-  }, []);
-
-  const nameById = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const p of profiles) {
-      if (p?.id) {
-        const preferred = (p.preferred_name ?? "").trim();
-        const full = (p.full_name ?? "").trim();
-        map[p.id] = preferred || full || p.id;
-      }
-    }
-    return map;
-  }, [profiles]);
-
-  const weekdayRateByStaff = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const r of payRates) {
-      map[r.staff_id] = Number(r.weekday_rate ?? 0);
-    }
-    return map;
-  }, [payRates]);
-
-  function staffLabel(staffId: string) {
-    return nameById[staffId] ?? staffId;
-  }
-
-  function isStaffActive(staffId: string) {
-    return profiles.find((profile) => profile.id === staffId)?.is_active === true;
-  }
-
-  function historicalStaffLabel(staffId: string) {
-    return `${staffLabel(staffId)}${isStaffActive(staffId) ? "" : " (INACTIVE)"}`;
-  }
-
-  async function confirmStaffStillActive(staffId: string) {
-    const result = await supabase
-      .from("profiles")
-      .select("is_active")
-      .eq("id", staffId)
-      .maybeSingle();
-
-    if (result.error) {
-      setMsg("Could not confirm employee status: " + result.error.message);
-      return false;
-    }
-
-    if (result.data?.is_active !== true) {
-      setMsg("This employee is inactive and cannot receive a new workforce assignment.");
-      return false;
-    }
-
-    return true;
-  }
-
-  async function fetchData(successMessage = "") {
-    if (!isManagerOrOwner) return;
-    const id = ++requestId.current;
+  async function load() {
+    if (!viewer) return;
+    const id = ++request.current;
     setLoading(true);
-    setMsg("");
-
+    setError("");
     try {
-      const { startISO, endISO } = rosterBounds(fromDate, toDate);
-      const coverageRange = rosterBounds(fromDate, fromDate);
-
-      const clockWindowStart = new Date(new Date(startISO).getTime() - 6 * 60 * 60 * 1000).toISOString();
-      const clockWindowEnd = new Date(new Date(endISO).getTime() + 6 * 60 * 60 * 1000).toISOString();
-
-      const [shiftRes, clockRes, profileRes, rateRes, leaveRes, coverageRows] = await Promise.all([
-        supabase
-          .from("shifts")
-          .select("*")
-          .eq("store_id", STORE_ID)
-          .gte("shift_start", startISO)
-          .lt("shift_start", endISO)
-          .order("shift_start", { ascending: true })
-          .limit(1000),
-
-        supabase
-          .from("time_clock")
-          .select("*")
-          .gte("clock_in_at", clockWindowStart)
-          .lt("clock_in_at", clockWindowEnd)
-          .order("clock_in_at", { ascending: true })
-          .limit(3000),
-
-        supabase.from("profiles").select("*").order("full_name", { ascending: true }),
-
-        supabase
-          .from("staff_pay_rates")
-          .select("staff_id, weekday_rate, saturday_rate, sunday_rate, holiday_rate")
-          .eq("store_id", STORE_ID),
-
-        supabase
-          .from("staff_unavailability")
-          .select("id, staff_id, start_at, end_at, reason")
-          .eq("store_id", STORE_ID)
-          .lt("start_at", endISO)
-          .gt("end_at", startISO)
-          .order("start_at", { ascending: true }),
-        readRosterRows(supabase, STORE_ID, coverageRange.startISO, coverageRange.endISO).catch(() => null),
+      const { startISO, endISO } = rosterBounds(range.start, range.end);
+      // The buffer is only for matching/conflict detection. The visible records use the selected range.
+      const clockMin = new Date(Date.parse(startISO) - 24 * 3600000).toISOString();
+      const [shifts, clocks, people, rates, manual] = await Promise.all([
+        readPages((a, b) => supabase.from("shifts")
+          .select("id,staff_id,shift_start,shift_end,shift_status,parent_shift_id,covered_by_staff_id,cover_note,break_minutes,hourly_rate")
+          .eq("store_id", store).lt("shift_start", endISO).gt("shift_end", startISO)
+          .order("shift_start").order("id").range(a, b)),
+        readPages((a, b) => supabase.from("time_clock").select("*")
+          .gte("clock_in_at", clockMin).lt("clock_in_at", endISO).order("clock_in_at").order("id").range(a, b)),
+        supabase.from("profiles").select("id,full_name,preferred_name,is_active").order("full_name"),
+        supabase.from("staff_pay_rates").select("staff_id").eq("store_id", store),
+        loadManualWork(supabase, store, range.start, range.end).catch(() => null),
       ]);
-
-      if (id !== requestId.current) return;
-      setCoverage({ date: fromDate, rows: coverageRows });
-      if (shiftRes.error) return setMsg("Error fetching shifts: " + shiftRes.error.message);
-      if (clockRes.error) return setMsg("Error fetching time_clock: " + clockRes.error.message);
-      if (profileRes.error) return setMsg("Error fetching profiles: " + profileRes.error.message);
-      if (rateRes.error) return setMsg("Error fetching pay rates: " + rateRes.error.message);
-      if (leaveRes.error) return setMsg("Error fetching leave: " + leaveRes.error.message);
-
-      setShifts((shiftRes.data ?? []) as any);
-      setClocks((clockRes.data ?? []) as any);
-      setProfiles((profileRes.data ?? []) as any);
-      setPayRates((rateRes.data ?? []) as any);
-      setLeaveRows((leaveRes.data ?? []) as any);
-      if (successMessage) setMsg(successMessage);
-    } catch (e: any) {
-      if (id === requestId.current) setMsg("Error: " + (e?.message ?? String(e)));
-    } finally {
-      if (id === requestId.current) setLoading(false);
-    }
+      if (id !== request.current) return;
+      if (people.error || rates.error) throw new Error("Staff information is unavailable.");
+      setData({ shifts: shifts as Shift[], clocks: clocks as Clock[], manual, people: people.data ?? [],
+        storeStaff: (rates.data ?? []).map(row => row.staff_id), forRange: rangeKey });
+    } catch {
+      if (id === request.current) {
+        setError("Attendance could not be loaded. Try refreshing.");
+        setData(undefined);
+      }
+    } finally { if (id === request.current) setLoading(false); }
   }
-
-  useEffect(() => {
-    if (!authLoading && isManagerOrOwner) fetchData();
+  useEffect(() => { void load(); /* Range and authenticated viewer are the fetch keys. */
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authLoading, viewerRole, fromDate, toDate]);
-  useEffect(() => {
-    if (loading || !shifts.length) return;
-    const target = window.location.hash.slice(1);
-    if (/^shift-\d+$/.test(target)) document.getElementById(target)?.scrollIntoView({ block: "center" });
-  }, [loading, shifts]);
+  }, [rangeKey, viewer]);
 
-  function findClockForShift(shift: Shift) {
-    const byId = clocks.find((c) => c.shift_id === shift.id);
-    if (byId) return byId;
-
-    const sStart = new Date(shift.shift_start).getTime();
-    const sEnd = new Date(shift.shift_end).getTime();
-    if (Number.isNaN(sStart) || Number.isNaN(sEnd)) return null;
-
-    const windowStart = sStart - 6 * 60 * 60 * 1000;
-    const windowEnd = sEnd + 6 * 60 * 60 * 1000;
-
-    const candidates = clocks
-      .filter((c) => c.staff_id === shift.staff_id && c.clock_in_at)
-      .filter((c) => {
-        const t = new Date(c.clock_in_at as string).getTime();
-        return t >= windowStart && t <= windowEnd;
-      });
-
-    if (candidates.length === 0) return null;
-
-    candidates.sort((a, b) => {
-      const ta = new Date(a.clock_in_at as string).getTime();
-      const tb = new Date(b.clock_in_at as string).getTime();
-      return Math.abs(ta - sStart) - Math.abs(tb - sStart);
+  const records = useMemo(() => {
+    if (!ready || !data) return [];
+    return data.clocks.filter(clock => {
+      if (!clock.clock_in_at || (filter !== "all" && clock.staff_id !== filter)) return false;
+      const startDate = melbourneDate(Date.parse(clock.clock_in_at));
+      return startDate >= range.start && startDate <= range.end;
+    }).map(clock => {
+      const start = clock.adjusted_clock_in_at ?? clock.clock_in_at;
+      const end = clock.adjusted_clock_out_at ?? clock.clock_out_at;
+      const candidates = data.shifts.filter(s => s.staff_id === clock.staff_id && start && end &&
+        workRangesOverlap(start, end, s.shift_start, s.shift_end));
+      const primary = data.shifts.find(s => s.id === clock.shift_id && s.staff_id === clock.staff_id);
+      const shift = primary ?? (candidates.length === 1 ? candidates[0] : undefined);
+      const mins = start && end ? Math.max(0, (Date.parse(end) - Date.parse(start)) / 60000 - Number(shift?.break_minutes ?? 0)) : 0;
+      const hours = round2(mins / 60);
+      const payable = !!shift && !["CANCELLED", "ABSENT", "SICK", "COVERED"].includes(shift.shift_status ?? "");
+      return { clock, shift, hours, pay: payable ? round2(hours * Number(shift.hourly_rate ?? 0)) : 0 };
     });
+  }, [data, ready, filter, range.start, range.end]);
+  const manuals = ready ? (data?.manual ?? []).filter(row => filter === "all" || row.staff_id === filter) : [];
+  const approved = manualPay(manuals, data?.clocks ?? []);
+  const missing = ready ? (data?.shifts ?? []).filter(shift => {
+    const date = melbourneDate(Date.parse(shift.shift_start));
+    return date >= range.start && date <= range.end && date <= melbourneDate() &&
+      (filter === "all" || filter === shift.staff_id) && ["SCHEDULED", "WORKED"].includes(shift.shift_status ?? "SCHEDULED") &&
+      !records.some(row => row.shift?.id === shift.id) && !manuals.some(row => row.matched_shift_id === shift.id);
+  }) : [];
+  const people = data?.people ?? [];
+  const name = (id: string) => {
+    const person = people.find(row => row.id === id);
+    return person?.preferred_name?.trim() || person?.full_name?.trim() || id.slice(0, 8);
+  };
+  const staff = people.filter(p => p.is_active && data?.storeStaff.includes(p.id)).map(p => ({ id: p.id, name: name(p.id) }));
+  const options = new Set([...staff.map(p => p.id), ...(ready ? data?.shifts.map(s => s.staff_id) ?? [] : []),
+    ...(ready ? data?.clocks.map(c => c.staff_id) ?? [] : []), ...(ready ? data?.manual?.map(row => row.staff_id) ?? [] : []),
+    ...(filter === "all" ? [] : [filter])]);
 
-    return candidates[0];
-  }
-
-  function getClockEffectiveRange(clock: TimeClock) {
-    const startISO = clock.adjusted_clock_in_at ?? clock.clock_in_at;
-    const endISO = clock.adjusted_clock_out_at ?? clock.clock_out_at ?? startISO;
-
-    if (!startISO || !endISO) return null;
-
-    const startMs = new Date(startISO).getTime();
-    const endMs = new Date(endISO).getTime();
-
-    if (Number.isNaN(startMs) || Number.isNaN(endMs)) return null;
-
-    return {
-      startISO,
-      endISO,
-      startMs,
-      endMs,
-    };
-  }
-
-  function clockOverlapMinutesWithShift(clock: TimeClock, shift: Shift) {
-    const range = getClockEffectiveRange(clock);
-    if (!range) return 0;
-
-    const shiftStart = new Date(shift.shift_start).getTime();
-    const shiftEnd = new Date(shift.shift_end).getTime();
-
-    const overlapStart = Math.max(shiftStart, range.startMs);
-    const overlapEnd = Math.min(shiftEnd, range.endMs);
-
-    if (overlapEnd <= overlapStart) return 0;
-
-    return Math.round((overlapEnd - overlapStart) / 60000);
-  }
-
-  function hasOverlappingRosteredShift(staffId: string, targetShift: Shift) {
-    return shifts.some((s) => {
-      if (s.staff_id !== staffId) return false;
-      if (s.id === targetShift.id) return false;
-
-      const status = normalizeShiftStatus(s.shift_status);
-      if (status === "CANCELLED") return false;
-
-      return overlaps(
-        s.shift_start,
-        s.shift_end,
-        targetShift.shift_start,
-        targetShift.shift_end
-      );
-    });
-  }
-
-  function findCoverClockForShift(shift: Shift) {
-    const sStart = new Date(shift.shift_start).getTime();
-    const sEnd = new Date(shift.shift_end).getTime();
-    if (Number.isNaN(sStart) || Number.isNaN(sEnd)) return null;
-
-    const nearbyWindowStart = sStart - 3 * 60 * 60 * 1000;
-    const nearbyWindowEnd = sEnd + 3 * 60 * 60 * 1000;
-
-    function candidateHasOwnMatchedShiftClock(staffId: string) {
-      return shifts.some((s) => {
-        if (s.staff_id !== staffId) return false;
-        if (s.id === shift.id) return false;
-
-        const status = normalizeShiftStatus(s.shift_status);
-        if (status === "CANCELLED") return false;
-
-        // 只看和当前缺勤班有重叠的班
-        if (!overlaps(s.shift_start, s.shift_end, shift.shift_start, shift.shift_end)) return false;
-
-        // 关键：如果他自己的班已经能匹配到 clock，就不能再把他当 cover
-        const ownClock = findClockForShift(s);
-        return !!ownClock;
-      });
-    }
-
-    const candidates = clocks
-      .filter((c) => c.staff_id !== shift.staff_id)
-      .filter((c) => !!(c.adjusted_clock_in_at ?? c.clock_in_at))
-      .filter((c) => c.shift_id == null) // 已经直接绑到某个 shift 的 clock，不拿来做 cover
-      .map((c) => {
-        const range = getClockEffectiveRange(c);
-        if (!range) return null;
-
-        const overlapMin = clockOverlapMinutesWithShift(c, shift);
-        const hasOwnRoster = hasOverlappingRosteredShift(c.staff_id, shift);
-        const hasOwnMatchedClock = candidateHasOwnMatchedShiftClock(c.staff_id);
-
-        const isNearby =
-          range.startMs >= nearbyWindowStart && range.startMs <= nearbyWindowEnd;
-
-        return {
-          clock: c,
-          overlapMin,
-          hasOwnRoster,
-          hasOwnMatchedClock,
-          isNearby,
-          distanceToShiftStart: Math.abs(range.startMs - sStart),
-        };
-      })
-      .filter((x): x is NonNullable<typeof x> => !!x);
-
-    if (candidates.length === 0) return null;
-
-    const unrosteredOverlap = candidates
-      .filter((x) => x.overlapMin >= 30 && !x.hasOwnRoster && !x.hasOwnMatchedClock)
-      .sort((a, b) => {
-        if (b.overlapMin !== a.overlapMin) return b.overlapMin - a.overlapMin;
-        return a.distanceToShiftStart - b.distanceToShiftStart;
-      });
-
-    if (unrosteredOverlap.length > 0) {
-      return unrosteredOverlap[0].clock;
-    }
-
-    const unrosteredNearby = candidates
-      .filter((x) => x.isNearby && !x.hasOwnRoster && !x.hasOwnMatchedClock)
-      .sort((a, b) => a.distanceToShiftStart - b.distanceToShiftStart);
-
-    if (unrosteredNearby.length > 0) {
-      return unrosteredNearby[0].clock;
-    }
-
-    return null;
-  }
-
-  function findLeaveForShift(shift: Shift) {
-    const matches = leaveRows.filter(
-      (l) =>
-        l.staff_id === shift.staff_id &&
-        overlaps(l.start_at, l.end_at, shift.shift_start, shift.shift_end) &&
-        getLeaveCategory(l.reason) !== null
-    );
-
-    if (matches.length === 0) return null;
-    return matches[0];
-  }
-
-  async function getHourlyRateForShift(staffId: string, shiftStartISO: string): Promise<number> {
-    const row = payRates.find((r) => r.staff_id === staffId);
-    if (!row) {
-      throw new Error("Could not find pay rate for this staff member.");
-    }
-
-    if (isVictoriaPublicHolidayISO(shiftStartISO)) {
-      return Number(row.holiday_rate ?? 0);
-    }
-
-    const day = new Date(shiftStartISO).getDay();
-    if (day === 6) return Number(row.saturday_rate ?? 0);
-    if (day === 0) return Number(row.sunday_rate ?? 0);
-    return Number(row.weekday_rate ?? 0);
-  }
-
-  async function createClockForShift(shift: Shift) {
+  async function saveAdjustment(clock: Clock, clear = false) {
+    if (!viewer || saving.current) return;
+    const start = clear ? null : datetimeISO(edits[clock.id]?.start ?? inputTime(clock.adjusted_clock_in_at ?? clock.clock_in_at));
+    const end = clear ? null : datetimeISO(edits[clock.id]?.end ?? inputTime(clock.adjusted_clock_out_at ?? clock.clock_out_at));
+    if (!clear && (!start || !end || end <= start)) { setError("Enter valid adjusted times in Melbourne time."); return; }
+    if (clear && !window.confirm("Clear the adjustment and return to the device times?")) return;
+    saving.current = true;
     setLoading(true);
-    setMsg("");
     try {
-      const payload: any = {
-        shift_id: shift.id,
-        staff_id: shift.staff_id,
-        clock_in_at: shift.shift_start,
-        clock_out_at: shift.shift_end,
-        device_tag: "MANUAL_CREATE",
-      };
-
-      const { error } = await supabase.from("time_clock").insert(payload);
-      if (error) {
-        setMsg("Create clock failed: " + error.message);
-        return;
-      }
-
-      setMsg("Clock record created.");
-      await fetchData();
-    } finally {
-      setLoading(false);
-    }
+      const result = await supabase.from("time_clock").update({
+        adjusted_clock_in_at: start, adjusted_clock_out_at: end, adjusted_reason: null, adjusted_by: viewer, adjusted_at: new Date().toISOString(),
+      }).eq("id", clock.id).select("id").maybeSingle();
+      if (result.error || !result.data) throw new Error("Unable to save the adjustment. No device times were changed.");
+      setEdits(values => { const next = { ...values }; delete next[clock.id]; return next; });
+      setNotice(clear ? "Adjustment cleared." : "Adjustment saved.");
+      await load();
+    } catch (err) { setError(err instanceof Error ? err.message : "Adjustment failed."); }
+    finally { saving.current = false; setLoading(false); }
   }
 
-  async function saveAdjustment(clockId: number) {
+  async function approve(row: ManualWork) {
+    if (saving.current || !window.confirm("Approve this manual work record for payroll?")) return;
+    saving.current = true;
     setLoading(true);
-    setMsg("");
+    setError("");
     try {
-      const inLocal = editIn[clockId] ?? "";
-      const outLocal = editOut[clockId] ?? "";
-
-      const adjustedInISO = inLocal ? new Date(inLocal).toISOString() : null;
-      const adjustedOutISO = outLocal ? new Date(outLocal).toISOString() : null;
-
-      if (!adjustedInISO || !adjustedOutISO) {
-        setMsg("Please select both adjusted Clock In and Clock Out.");
-        return;
-      }
-
-      const payload: any = {
-        adjusted_clock_in_at: adjustedInISO,
-        adjusted_clock_out_at: adjustedOutISO,
-        adjusted_reason: null,
-        adjusted_by: viewerId,
-        adjusted_at: new Date().toISOString(),
-      };
-
-      const { error } = await supabase.from("time_clock").update(payload).eq("id", clockId);
-      if (error) {
-        setMsg("Save failed: " + error.message);
-        return;
-      }
-
-      setEditIn(previous => { const next = { ...previous }; delete next[clockId]; return next; });
-      setEditOut(previous => { const next = { ...previous }; delete next[clockId]; return next; });
-      await fetchData("调整已保存。");
-    } finally {
-      setLoading(false);
-    }
+      await changeManualWork(supabase, { action: "approve", id: row.id, version: row.version_id });
+      setNotice("Work record approved for payroll.");
+      await load();
+    } catch (err) { setError(err instanceof Error ? err.message : "Approval failed."); }
+    finally { saving.current = false; setLoading(false); }
   }
 
-  async function clearAdjustment(clockId: number) {
-    setLoading(true);
-    setMsg("");
-    try {
-      const payload: any = {
-        adjusted_clock_in_at: null,
-        adjusted_clock_out_at: null,
-        adjusted_reason: null,
-        adjusted_by: viewerId,
-        adjusted_at: new Date().toISOString(),
-      };
-
-      const { error } = await supabase.from("time_clock").update(payload).eq("id", clockId);
-      if (error) {
-        setMsg("Clear adjustment failed: " + error.message);
-        return;
-      }
-
-      setEditIn(previous => { const next = { ...previous }; delete next[clockId]; return next; });
-      setEditOut(previous => { const next = { ...previous }; delete next[clockId]; return next; });
-
-      setMsg("Adjustment cleared.");
-      await fetchData();
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function updateShiftStatus(shiftId: number, status: ShiftStatus) {
-    setLoading(true);
-    setMsg("");
-
-    try {
-      const payload: any = {
-        shift_status: status,
-        shift_status_note: null,
-        shift_status_updated_by: viewerId,
-        shift_status_updated_at: new Date().toISOString(),
-      };
-
-      if (status !== "COVERED") {
-        payload.covered_by_staff_id = null;
-        payload.parent_shift_id = null;
-        payload.cover_note = null;
-      }
-
-      const { error } = await supabase.from("shifts").update(payload).eq("id", shiftId);
-
-      if (error) {
-        setMsg("Update shift status failed: " + error.message);
-        return;
-      }
-
-      setMsg(`Shift marked as ${status}.`);
-      await fetchData();
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function deleteShift(shiftId: number) {
-    if (!confirm("Delete this shift completely? This cannot be undone.")) return;
-
-    setLoading(true);
-    setMsg("");
-
-    try {
-      const [currentReference, historicalReference] = await Promise.all([
-        supabase.from("work_periods").select("id").eq("matched_shift_id", shiftId).limit(1),
-        supabase.from("work_period_versions").select("id").eq("matched_shift_id", shiftId).limit(1),
-      ]);
-
-      if (currentReference.error || historicalReference.error) {
-        setMsg("Could not verify attendance history for this shift. Please try again before deleting it.");
-        return;
-      }
-
-      if ((currentReference.data?.length ?? 0) > 0 || (historicalReference.data?.length ?? 0) > 0) {
-        setMsg(
-          "This shift is already part of attendance history and can’t be deleted. Please correct the attendance record or change the shift status instead."
-        );
-        return;
-      }
-
-      const linkedClock = clocks.find((c) => c.shift_id === shiftId);
-
-      if (linkedClock) {
-        const unlink = await supabase
-          .from("time_clock")
-          .update({ shift_id: null })
-          .eq("id", linkedClock.id);
-
-        if (unlink.error) {
-          setMsg("Unlink clock failed: " + unlink.error.message);
-          return;
-        }
-      }
-
-      const { error } = await supabase.from("shifts").delete().eq("id", shiftId);
-
-      if (error) {
-        if (error.code === "23503") {
-          if (linkedClock) {
-            const restoreClockLink = await supabase
-              .from("time_clock")
-              .update({ shift_id: shiftId })
-              .eq("id", linkedClock.id);
-
-            if (restoreClockLink.error) {
-              setMsg(
-                "This shift is part of attendance history and could not be deleted, but its clock link could not be restored. Please refresh and repair the clock link before continuing."
-              );
-              return;
-            }
-          }
-
-          setMsg(
-            "This shift is already part of attendance history and can’t be deleted. Please correct the attendance record or change the shift status instead."
-          );
-          return;
-        }
-        setMsg("Delete shift failed: " + error.message);
-        return;
-      }
-
-      setMsg("Shift deleted.");
-      await fetchData();
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  function setToRoster(clockId: number, shift: Shift) {
-    const inVal = new Date(shift.shift_start);
-    const outVal = new Date(shift.shift_end);
-
-    const toLocal = (d: Date) => {
-      const pad = (n: number) => String(n).padStart(2, "0");
-      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(
-        d.getMinutes()
-      )}`;
-    };
-
-    setEditIn((p) => ({ ...p, [clockId]: toLocal(inVal) }));
-    setEditOut((p) => ({ ...p, [clockId]: toLocal(outVal) }));
-  }
-
-
-
-  function hasOwnRosterOverlap(staffId: string, startISO: string, endISO: string, ignoreShiftId?: number | null) {
-    return shifts.some((s) => {
-      if (s.staff_id !== staffId) return false;
-      if (ignoreShiftId && s.id === ignoreShiftId) return false;
-      const status = normalizeShiftStatus(s.shift_status);
-      if (status === "CANCELLED" || status === "COVERED") return false;
-      return overlaps(s.shift_start, s.shift_end, startISO, endISO);
-    });
-  }
-
-  function getClockRange(clock: TimeClock) {
-    const startISO = clock.adjusted_clock_in_at ?? clock.clock_in_at;
-    const endISO = clock.adjusted_clock_out_at ?? clock.clock_out_at ?? startISO;
-    if (!startISO || !endISO) return null;
-    return { startISO, endISO };
-  }
-
-  function getDefaultCoverStaffId(shift: Shift, coverClock: TimeClock | null) {
-    return (
-      coverStaffByShift[shift.id] ??
-      shift.covered_by_staff_id ??
-      (coverClock && isStaffActive(coverClock.staff_id) ? coverClock.staff_id : null) ??
-      ""
-    );
-  }
-
-  async function createShiftFromClock(
-    clock: TimeClock,
-    options?: {
-      parentShift?: Shift | null;
-      markParentCovered?: boolean;
-      note?: string;
-    }
-  ) {
-    setLoading(true);
-    setMsg("");
-    try {
-      // This reconciles an existing clock record, so inactive historical staff remain repairable.
-      const range = getClockRange(clock);
-      if (!range) {
-        setMsg("Cannot create shift because this clock has no valid time range.");
-        return;
-      }
-
-      if (hasOwnRosterOverlap(clock.staff_id, range.startISO, range.endISO, null)) {
-        setMsg("This staff member already has an overlapping shift in this time range.");
-        return;
-      }
-
-      const hourlyRate = await getHourlyRateForShift(clock.staff_id, range.startISO);
-
-      const insertPayload: any = {
-        store_id: STORE_ID,
-        staff_id: clock.staff_id,
-        shift_start: range.startISO,
-        shift_end: range.endISO,
-        break_minutes: 0,
-        hourly_rate: hourlyRate,
-        shift_status: "SCHEDULED",
-        created_by: viewerId,
-        parent_shift_id: options?.parentShift?.id ?? null,
-      };
-
-      const ins = await supabase.from("shifts").insert(insertPayload).select("id").single();
-      if (ins.error) {
-        setMsg("Create shift failed: " + ins.error.message);
-        return;
-      }
-
-      const newShiftId = (ins.data as any)?.id ?? null;
-
-      if (options?.markParentCovered && options.parentShift) {
-        const up = await supabase
-          .from("shifts")
-          .update({
-            shift_status: "COVERED",
-            covered_by_staff_id: clock.staff_id,
-            cover_note: options?.note ?? null,
-            shift_status_note: null,
-            shift_status_updated_by: viewerId,
-            shift_status_updated_at: new Date().toISOString(),
-          })
-          .eq("id", options.parentShift.id);
-
-        if (up.error) {
-          setMsg("Cover shift was created, but updating original shift failed: " + up.error.message);
-          await fetchData();
-          return;
-        }
-      }
-
-      if (newShiftId) {
-        const clockLink = await supabase.from("time_clock").update({ shift_id: newShiftId }).eq("id", clock.id);
-        if (clockLink.error) {
-          setMsg("Shift created, but linking clock failed: " + clockLink.error.message);
-          await fetchData();
-          return;
-        }
-      }
-
-      setMsg(options?.markParentCovered ? "Cover shift created." : "Shift created from unrostered clock.");
-      await fetchData();
-    } catch (e: any) {
-      setMsg("Create shift failed: " + (e?.message ?? "Unknown error"));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-    async function createCoverShiftForRow(shift: Shift, suggestedClock?: TimeClock | null) {
-    setLoading(true);
-    setMsg("");
-
-    try {
-      const selectedCoverStaffId = getDefaultCoverStaffId(shift, suggestedClock ?? null);
-
-      if (!selectedCoverStaffId) {
-        setMsg("Please select the covering staff first.");
-        return;
-      }
-
-      if (!(await confirmStaffStillActive(selectedCoverStaffId))) return;
-
-      const hourlyRate = await getHourlyRateForShift(selectedCoverStaffId, shift.shift_start);
-
-      // 1) 先创建顶班员工的新 shift
-      const insertPayload: any = {
-        store_id: STORE_ID,
-        staff_id: selectedCoverStaffId,
-        shift_start: shift.shift_start,
-        shift_end: shift.shift_end,
-        break_minutes: shift.break_minutes ?? 0,
-        hourly_rate: hourlyRate,
-        shift_status: "SCHEDULED",
-        parent_shift_id: shift.id,
-        created_by: viewerId,
-      };
-
-      const ins = await supabase
-        .from("shifts")
-        .insert(insertPayload)
-        .select("id")
-        .single();
-
-      if (ins.error || !ins.data?.id) {
-        setMsg("Create cover shift failed: " + (ins.error?.message ?? "Could not create shift."));
-        return;
-      }
-
-      const newShiftId = ins.data.id as number;
-
-      // 2) 把原 shift 标成 COVERED，并记录 covered_by_staff_id
-      const updatePayload: any = {
-        shift_status: "COVERED",
-        covered_by_staff_id: selectedCoverStaffId,
-        shift_status_updated_by: viewerId,
-        shift_status_updated_at: new Date().toISOString(),
-      };
-
-      const up = await supabase.from("shifts").update(updatePayload).eq("id", shift.id);
-
-      if (up.error) {
-        setMsg("Created cover shift, but failed to update original shift: " + up.error.message);
-        return;
-      }
-
-      // 3) 如果有 clock，就顺手把 clock 绑到新 shift；没有也照样成功
-      const matchedClock =
-        clocks.find((c) => {
-          if (c.staff_id !== selectedCoverStaffId) return false;
-
-          const startISO = c.adjusted_clock_in_at ?? c.clock_in_at;
-          const endISO = c.adjusted_clock_out_at ?? c.clock_out_at ?? startISO;
-          if (!startISO || !endISO) return false;
-
-          return overlaps(startISO, endISO, shift.shift_start, shift.shift_end);
-        }) ?? null;
-
-      if (matchedClock) {
-        const link = await supabase
-          .from("time_clock")
-          .update({ shift_id: newShiftId })
-          .eq("id", matchedClock.id);
-
-        if (link.error) {
-          setMsg("Cover shift created, but failed to link clock: " + link.error.message);
-          await fetchData();
-          return;
-        }
-
-        setMsg("Cover shift created and linked to the covering staff clock.");
-        await fetchData();
-        return;
-      }
-
-      // 4) 没有打卡也允许成功
-      setMsg("Cover shift created. No clock was linked yet.");
-      await fetchData();
-    } catch (e: any) {
-      setMsg("Create cover shift failed: " + (e?.message ?? "Unknown error"));
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  function findLikelyCoverTargetForClock(clock: TimeClock) {
-    const range = getClockRange(clock);
-    if (!range) return null;
-
-    if (hasOwnRosterOverlap(clock.staff_id, range.startISO, range.endISO, null)) return null;
-
-    const candidates = shifts
-      .filter((s) => s.staff_id !== clock.staff_id)
-      .filter((s) => {
-        const status = normalizeShiftStatus(s.shift_status);
-        if (status === "CANCELLED" || status === "COVERED") return false;
-        return overlaps(s.shift_start, s.shift_end, range.startISO, range.endISO);
-      })
-      .filter((s) => !findClockForShift(s))
-      .map((s) => {
-        const overlap = Math.max(
-          0,
-          Math.round(
-            (Math.min(new Date(s.shift_end).getTime(), new Date(range.endISO).getTime()) -
-              Math.max(new Date(s.shift_start).getTime(), new Date(range.startISO).getTime())) /
-              60000
-          )
-        );
-        return { shift: s, overlap };
-      })
-      .filter((x) => x.overlap >= 30)
-      .sort((a, b) => b.overlap - a.overlap);
-
-    return candidates[0]?.shift ?? null;
-  }
-
-  function getPayrollResult(shift: Shift, clock: TimeClock | null, leave: LeaveRecord | null) {
-    const status = normalizeShiftStatus(shift.shift_status);
-    const breakMin = shift.break_minutes ?? 0;
-
-    const rosterMin = minutesBetween(shift.shift_start, shift.shift_end);
-    const rawMin = clock ? minutesBetween(clock.clock_in_at, clock.clock_out_at) : null;
-
-    const adjIn = clock?.adjusted_clock_in_at ?? null;
-    const adjOut = clock?.adjusted_clock_out_at ?? null;
-    const adjMin = adjIn && adjOut ? minutesBetween(adjIn, adjOut) : null;
-
-    const rosterWorkMin = rosterMin !== null ? Math.max(0, rosterMin - breakMin) : 0;
-    const rawWorkMin = rawMin !== null ? Math.max(0, rawMin - breakMin) : null;
-    const adjWorkMin = adjMin !== null ? Math.max(0, adjMin - breakMin) : null;
-
-    if (leave) {
-      const leaveType = getLeaveCategory(leave.reason);
-      const rate = Number(shift.hourly_rate ?? 0);
-      const payClass: PayClass = leaveType === "ANNUAL_LEAVE" ? "ANNUAL_LEAVE" : "SICK_LEAVE";
-      const hours = round2(rosterWorkMin / 60);
-      return {
-        payClass,
-        source: "LEAVE",
-        hours,
-        pay: round2(hours * rate),
-      };
-    }
-
-    if (isNoPayStatus(status)) {
-      return {
-        payClass: status as PayClass,
-        source: status,
-        hours: 0,
-        pay: 0,
-      };
-    }
-
-    const payrollWorkMin = adjWorkMin ?? rawWorkMin ?? rosterWorkMin;
-    const source =
-      adjWorkMin !== null ? "ADJUSTED" : rawWorkMin !== null ? "RAW" : rosterWorkMin !== null ? "ROSTER" : "NONE";
-
-    const hours = round2((payrollWorkMin ?? 0) / 60);
-
-    if (isVictoriaPublicHolidayISO(shift.shift_start)) {
-      return {
-        payClass: "PUBLIC_HOLIDAY" as PayClass,
-        source,
-        hours,
-        pay: round2(hours * Number(shift.hourly_rate ?? 0)),
-      };
-    }
-
-    const baseType = getDayTypeByISO(shift.shift_start);
-    return {
-      payClass: baseType as PayClass,
-      source,
-      hours,
-      pay: round2(hours * Number(shift.hourly_rate ?? 0)),
-    };
-  }
-
-  function getAlerts(
-    shift: Shift,
-    clock: TimeClock | null,
-    coverClock: TimeClock | null,
-    leave: LeaveRecord | null
-  ) {
-    const alerts: { label: string; kind: "red" | "yellow" | "blue" | "gray" | "purple" }[] = [];
-
-    if (leave) {
-      const leaveType = getLeaveCategory(leave.reason);
-      alerts.push({
-        label: leaveType === "ANNUAL_LEAVE" ? "ANNUAL LEAVE" : "SICK LEAVE",
-        kind: "purple",
-      });
-    }
-
-    if (isVictoriaPublicHolidayISO(shift.shift_start)) {
-      alerts.push({ label: "PUBLIC HOLIDAY", kind: "yellow" });
-    }
-
-    if (!clock) {
-      if (coverClock) {
-        alerts.push({ label: "POSSIBLE COVER SHIFT", kind: "blue" });
-      } else {
-        alerts.push({ label: "NO CLOCK", kind: "gray" });
-      }
-      return alerts;
-    }
-
-    if (clock.clock_in_at && !clock.clock_out_at) {
-      alerts.push({ label: "OPEN CLOCK", kind: "red" });
-    }
-
-    if (clock.clock_in_at && clock.clock_out_at) {
-      const inDate = new Date(clock.clock_in_at);
-      const outDate = new Date(clock.clock_out_at);
-
-      if (
-        inDate.getFullYear() !== outDate.getFullYear() ||
-        inDate.getMonth() !== outDate.getMonth() ||
-        inDate.getDate() !== outDate.getDate()
-      ) {
-        alerts.push({ label: "CROSSES MIDNIGHT", kind: "yellow" });
-      }
-
-      const rawMin = minutesBetween(clock.clock_in_at, clock.clock_out_at);
-      if (rawMin !== null && rawMin > 12 * 60) {
-        alerts.push({ label: "LONG SHIFT", kind: "yellow" });
-      }
-    }
-
-    return alerts;
-  }
-
-  const filteredShifts = useMemo(() => {
-    if (selectedStaffId === "ALL") return shifts;
-    return shifts.filter(
-      (shift) => shift.staff_id === selectedStaffId || shift.covered_by_staff_id === selectedStaffId
-    );
-  }, [shifts, selectedStaffId]);
-
-  const rows = useMemo(() => {
-    return filteredShifts.map((shift) => {
-      const clock = findClockForShift(shift);
-      const coverClock = !clock ? findCoverClockForShift(shift) : null;
-      const leave = findLeaveForShift(shift);
-      const payroll = getPayrollResult(shift, clock, leave);
-      const alerts = getAlerts(shift, clock, coverClock, leave);
-      const status = normalizeShiftStatus(shift.shift_status);
-
-      return {
-        shift,
-        clock,
-        coverClock,
-        leave,
-        payroll,
-        status,
-        alerts,
-      };
-    });
-  }, [filteredShifts, clocks, leaveRows, weekdayRateByStaff, coverStaffByShift, coverNoteByShift]);
-
-  const unrosteredClocks = useMemo(() => {
-    const matchedClockIds = new Set<number>();
-    for (const r of rows) {
-      if (r.clock?.id) matchedClockIds.add(r.clock.id);
-    }
-
-    return clocks
-      .filter((c) => !matchedClockIds.has(c.id))
-      .filter((c) => isClockInsideSelectedLocalDates(c, fromDate, toDate))
-      .filter((c) => selectedStaffId === "ALL" || c.staff_id === selectedStaffId)
-      .filter((c) => {
-        const range = getClockRange(c);
-        if (!range) return false;
-        return !hasOwnRosterOverlap(c.staff_id, range.startISO, range.endISO, null);
-      })
-      .map((c) => ({
-        clock: c,
-        likelyCoverShift: findLikelyCoverTargetForClock(c),
-      }))
-      .sort((a, b) => {
-        const ta = new Date(a.clock.adjusted_clock_in_at ?? a.clock.clock_in_at ?? 0).getTime();
-        const tb = new Date(b.clock.adjusted_clock_in_at ?? b.clock.clock_in_at ?? 0).getTime();
-        return ta - tb;
-      });
-  }, [clocks, rows, shifts, fromDate, toDate, selectedStaffId]);
-
-  const overallSummary = useMemo(() => {
-    let totalHours = 0;
-    let totalPay = 0;
-
-    for (const r of rows) {
-      totalHours += Number(r.payroll.hours ?? 0);
-      totalPay += Number(r.payroll.pay ?? 0);
-    }
-
-    return {
-      totalHours: round2(totalHours),
-      totalPay: round2(totalPay),
-    };
-  }, [rows]);
-
-  const activeStaffOptions = useMemo(() => {
-    const list = profiles
-      .filter((profile) => profile?.id && profile.is_active === true)
-      .map((profile) => ({
-        id: profile.id,
-        name: ((profile.preferred_name ?? "").trim() || (profile.full_name ?? "").trim() || profile.id) as string,
-      }));
-
-    list.sort((a, b) => a.name.localeCompare(b.name));
-    return list;
-  }, [profiles]);
-
-  const periodStaffOptions = useMemo(() => {
-    const staffIds = new Set<string>();
-
-    profiles.forEach((profile) => {
-      if (profile.id && profile.is_active === true) staffIds.add(profile.id);
-    });
-    shifts.forEach((shift) => {
-      staffIds.add(shift.staff_id);
-      if (shift.covered_by_staff_id) staffIds.add(shift.covered_by_staff_id);
-    });
-    clocks.forEach((clock) => {
-      if (isClockInsideSelectedLocalDates(clock, fromDate, toDate)) staffIds.add(clock.staff_id);
-    });
-    leaveRows.forEach((leave) => staffIds.add(leave.staff_id));
-
-    const profileById = new Map(profiles.map((profile) => [profile.id, profile]));
-    const list = Array.from(staffIds).map((staffId) => {
-      const profile = profileById.get(staffId);
-      return {
-        id: staffId,
-        name: nameById[staffId] ?? staffId,
-        isActive: profile?.is_active === true,
-      };
-    });
-
-    list.sort((a, b) => a.name.localeCompare(b.name));
-    return list;
-  }, [profiles, shifts, clocks, leaveRows, fromDate, toDate, nameById]);
-
-  if (authLoading) {
-    return (
-      <div style={{ background: WAK_BG, minHeight: "100vh", padding: 20 }}>
-        <div style={{ maxWidth: 1180, margin: "0 auto" }}>
-          <div
-            style={{
-              border: `1px solid ${BORDER}`,
-              borderRadius: 18,
-              background: CARD_BG,
-              padding: 24,
-              boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-            }}
-          >
-            <h1 style={{ margin: 0, color: TEXT }}>Roster & Time Clock Adjustment</h1>
-            <div style={{ marginTop: 10, color: MUTED }}>Loading permission...</div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (authError) return <div style={{ padding: 20 }}>
-    {authError} <button type="button" onClick={() => { void loadPermission(); }}>Retry</button>
-  </div>;
-
-  if (!isManagerOrOwner) {
-    return (
-      <div style={{ background: WAK_BG, minHeight: "100vh", padding: 20 }}>
-        <div style={{ maxWidth: 980, margin: "0 auto" }}>
-          <div
-            style={{
-              border: `1px solid ${BORDER}`,
-              borderRadius: 18,
-              background: CARD_BG,
-              padding: 24,
-              boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "flex-start",
-                gap: 16,
-                flexWrap: "wrap",
-              }}
-            >
-              <div>
-                <h1 style={{ marginTop: 0, color: TEXT }}>Roster & Time Clock Adjustment</h1>
-              </div>
-              <div>{actionButton("← Back to Home", () => (window.location.href = "/staff/home"))}</div>
+  const hours = records.reduce((sum, row) => sum + row.hours, 0) + approved.reduce((sum, row) => sum + row.hours, 0);
+  const pay = records.reduce((sum, row) => sum + row.pay, 0) + approved.reduce((sum, row) => sum + row.pay, 0);
+  const dateText = rosterDateLabel(range.start) + (range.end !== range.start ? " – " + rosterDateLabel(range.end) : "");
+  return <main className={styles.shell}>
+    <Head><title>Clock Adjustment | WAK Staff App</title></Head>
+    <div className={styles.attendance}>
+      <header className={styles.panel}>
+        <div className={styles.dayHead}><h1>Clock Adjustment</h1>
+          <a href="/staff/home" onClick={e => { if (mayDiscard()) leaving.current = true; else e.preventDefault(); }}>← Back Home</a></div>
+        <p>Review device clocks, correct attendance and approve manual work records.</p>
+      </header>
+      {!viewer ? <div className={styles.panel} role="status">{permission}</div> : <>
+        <section className={styles.panel} aria-label="Attendance filters">
+          <div className={styles.dayHead}>
+            <div className={styles.controls} aria-label="Date mode">
+              {([["day", "Day"], ["week", "Payroll Week"], ["custom", "Custom Range"]] as const).map(([mode, label]) =>
+                <button type="button" key={mode} aria-pressed={range.mode === mode} disabled={loading}
+                  onClick={() => { if (mode !== range.mode) view(mode, range.start, mode === "custom" ? range.end : range.start); }}>{label}</button>)}
             </div>
-
-            <div
-              style={{
-                padding: 14,
-                border: `1px solid ${BORDER}`,
-                borderRadius: 12,
-                background: "#fff",
-                color: TEXT,
-                marginTop: 8,
-              }}
-            >
-              <b>Access denied.</b> This page is only for <b>Owner / Manager</b>.
-              <br />
-              Your role: <b>{viewerRole ?? "UNKNOWN"}</b>
-            </div>
+            <button type="button" className={styles.primary} disabled={!ready || loading || data?.manual === null}
+              onClick={() => setManual({ date: range.start })}>Add Work Record</button>
           </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div style={{ background: WAK_BG, minHeight: "100vh", padding: 20 }}>
-      <div style={{ maxWidth: 1180, margin: "0 auto" }}>
-        <div
-          style={{
-            border: `1px solid ${BORDER}`,
-            borderRadius: 18,
-            background: CARD_BG,
-            padding: 20,
-            marginBottom: 16,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "flex-start",
-              gap: 16,
-              flexWrap: "wrap",
-            }}
-          >
-            <div>
-              <h1 style={{ margin: 0, color: TEXT }}>Roster & Time Clock Adjustment</h1>
-              <div style={{ marginTop: 6, color: MUTED }}>
-                Review roster, raw clock records, adjustments and payroll hours
-              </div>
-            </div>
-
-            <div>{actionButton("← 返回首页", () => {
-              if (allowLeaving()) { leaving.current = true; window.location.href = "/staff/home"; }
-            })}</div>
+          <p className={styles.dateLabel}>{dateText} · Melbourne</p>
+          <div className={styles.controls} style={{ margin: "10px 0" }}>
+            {range.mode === "custom" ? <>
+              <label>Start Date <input type="date" value={range.start} disabled={loading} onChange={e =>
+                view("custom", e.target.value, e.target.value > range.end ? e.target.value : range.end)} /></label>
+              <label>End Date <input type="date" value={range.end} min={range.start} disabled={loading}
+                onChange={e => view("custom", range.start, e.target.value)} /></label><small>Both dates included.</small>
+            </> : <>
+              <button type="button" disabled={loading} onClick={() => view(range.mode, shiftRosterDate(range.start, range.mode === "week" ? -7 : -1))}>
+                {range.mode === "week" ? "Previous Week" : "Previous Day"}</button>
+              <button type="button" disabled={loading} onClick={() => view(range.mode, melbourneDate())}>
+                {range.mode === "week" ? "This Payroll Week" : "Today"}</button>
+              <button type="button" disabled={loading} onClick={() => view(range.mode, shiftRosterDate(range.start, range.mode === "week" ? 7 : 1))}>
+                {range.mode === "week" ? "Next Week" : "Next Day"}</button>
+              {range.mode === "day" && <input type="date" aria-label="Choose Date" disabled={loading} value={range.start}
+                onChange={e => view("day", e.target.value)} />}
+            </>}
           </div>
-        </div>
-
-        <div
-          style={{
-            border: `1px solid ${BORDER}`,
-            borderRadius: 18,
-            background: CARD_BG,
-            padding: 18,
-            marginBottom: 16,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "flex-start",
-              gap: 16,
-              flexWrap: "wrap",
-              marginBottom: 14,
-            }}
-          >
-            <div>
-              <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>查看排班</h2>
-              <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-                班次按 Melbourne 日期显示。更改日期会保留员工筛选。
-              </div>
-            </div>
-
-            <div>{actionButton("＋ 添加班次", () => setCreateOpen(true), { primary: true, disabled: loading })}</div>
+          <div className={styles.controls}>
+            <label>Employee <select aria-label="Employee Filter" value={filter} disabled={loading}
+              onChange={e => { if (mayDiscard()) { setEdits({}); setFilter(e.target.value); } }}>
+              <option value="all">All employees</option>
+              {[...options].sort((a, b) => name(a).localeCompare(name(b))).map(id => <option key={id} value={id}>{name(id)}</option>)}
+            </select></label>
+            <button type="button" disabled={loading} onClick={() => { if (mayDiscard()) { setEdits({}); void load(); } }}>Refresh</button>
+            {loading && <span role="status">Loading attendance…</span>}
           </div>
-
-          <RosterDateNav date={fromDate} end={toDate} disabled={loading}
-            onShift={days => pickDates(shiftRosterDate(fromDate, days))}
-            onPick={date => pickDates(date)}
-            onToday={() => pickDates(melbourneDate())} />
-          <div
-            style={{
-              display: "flex",
-              gap: 14,
-              alignItems: "end",
-              flexWrap: "wrap",
-              marginTop: 10,
-            }}
-          >
-            <div>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>查看到（含当天）</div>
-              <input
-                aria-label="查看到"
-                type="date"
-                value={toDate}
-                min={fromDate}
-                onChange={(e) => { if (isRosterDate(e.target.value)) pickDates(fromDate, e.target.value); }}
-                disabled={loading}
-                style={inputStyle(170)}
-              />
-            </div>
-
-            <div style={{ minWidth: 150 }}>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>员工筛选</div>
-              <select
-                aria-label="员工筛选"
-                value={selectedStaffId}
-                onChange={(e) => { if (allowLeaving()) { clearEdits(); setSelectedStaffId(e.target.value); } }}
-                disabled={loading}
-                style={inputStyle("100%")}
-              >
-                <option value="ALL">全部员工</option>
-                {selectedStaffId !== "ALL" && !periodStaffOptions.some(s => s.id === selectedStaffId) && (
-                  <option value={selectedStaffId}>所选员工（本期没有记录）</option>
-                )}
-                {periodStaffOptions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}{s.isActive ? "" : " (INACTIVE)"}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {actionButton("刷新", () => { if (allowLeaving()) { clearEdits(); void fetchData(); } }, { disabled: loading })}
-
-            {loading && <span style={{ color: MUTED, fontWeight: 700 }}>Loading...</span>}
-          </div>
-          <div style={{ marginTop: 12 }}>
-            <p>首日排班覆盖 · 全部员工（不按打卡或筛选计算）</p>
-            {coverage?.date === fromDate && coverage.rows
-              ? <CoverageSummary date={fromDate} rows={coverage.rows} target={staffing.targets[fromDate]} />
-              : <p role="status">{loading ? "正在读取排班…" : "暂时无法读取排班覆盖。"}</p>}
-            <StaffingOverride key={`${fromDate}:${staffingRevision}`} date={fromDate} target={staffing.targets[fromDate]}
-              onSave={value => staffing.save(fromDate, value)} onDirtyChange={setStaffingDirty} />
-          </div>
-        </div>
-
-        {createOpen && <CreateRosterShift source="clock" date={fromDate} staff={activeStaffOptions}
-          initialStaff={activeStaffOptions.some(person => person.id === selectedStaffId) ? selectedStaffId : undefined}
-          onClose={() => setCreateOpen(false)} onSaved={fetchData} />}
-        {coverShift && <CreateRosterShift source="clock" date={melbourneDate(Date.parse(coverShift.shift_start))}
-          staff={activeStaffOptions.filter(person => person.id !== coverShift.staff_id)}
-          cover={{ id: coverShift.id, staffName: staffLabel(coverShift.staff_id),
-            start: melbourneTime(Date.parse(coverShift.shift_start)), end: melbourneTime(Date.parse(coverShift.shift_end)) }}
-          onClose={() => setCoverShift(null)} onSaved={fetchData} />}
-
-        {msg && (
-          <div
-            style={{
-              border: `1px solid ${BORDER}`,
-              background: "#fff",
-              padding: "12px 14px",
-              borderRadius: 12,
-              marginBottom: 16,
-              color: TEXT,
-            }}
-          >
-            {msg}
-          </div>
-        )}
-
-        {unrosteredClocks.length > 0 && (
-          <div
-            style={{
-              border: `1px solid ${BORDER}`,
-              borderRadius: 18,
-              background: CARD_BG,
-              padding: 18,
-              marginBottom: 16,
-              boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-            }}
-          >
-            <div style={{ marginBottom: 14 }}>
-              <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Unrostered Staff Detected</h2>
-              <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-                These clock records do not currently match any rostered shift.
-              </div>
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              {unrosteredClocks.map(({ clock, likelyCoverShift }) => {
-                const range = getClockRange(clock);
-                const startLabel = fmtAU(range?.startISO ?? clock.clock_in_at);
-                const endLabel = fmtAU(range?.endISO ?? clock.clock_out_at);
-                return (
-                  <div
-                    key={clock.id}
-                    style={{
-                      border: `1px solid ${BORDER}`,
-                      borderRadius: 12,
-                      background: likelyCoverShift ? "#F5F9FF" : "#FFFFFF",
-                      padding: 12,
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                      <div>
-                        <div style={{ fontWeight: 800, color: TEXT }}>{staffLabel(clock.staff_id)}</div>
-                        {!isStaffActive(clock.staff_id) ? (
-                          <div style={{ marginTop: 6 }}>{badge("INACTIVE", { kind: "red" })}</div>
-                        ) : null}
-                        <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>
-                          {startLabel} → {endLabel}
-                        </div>
-                        <div style={{ marginTop: 8 }}>
-                          {likelyCoverShift ? (
-                            badge(`LIKELY COVER FOR ${historicalStaffLabel(likelyCoverShift.staff_id)}`, { kind: "blue" })
-                          ) : (
-                            badge("EXTRA STAFF / UNROSTERED CLOCK", { kind: "yellow" })
-                          )}
-                        </div>
-                      </div>
-
-                      <div style={{ display: "flex", flexDirection: "column", gap: 6, alignItems: "flex-end" }}>
-                        {likelyCoverShift ? (
-                          actionButton("Use as Cover", () => createShiftFromClock(clock, {
-                            parentShift: likelyCoverShift,
-                            markParentCovered: true,
-                          }), { primary: true, disabled: loading })
-                        ) : null}
-
-                        {actionButton("Create Shift", () => createShiftFromClock(clock), {
-                          primary: !likelyCoverShift,
-                          disabled: loading,
-                        })}
-                      </div>
-                    </div>
+        </section>
+        {notice && <p className={styles.panel} role="status">{notice}</p>}
+        {error && <p className={styles.panel} role="alert">{error}</p>}
+        {ready && data?.manual === null && <p className={styles.panel} role="alert">Manual records are unavailable. Totals may be incomplete.</p>}
+        {ready && <>
+          <section className={styles.panel} aria-label="Summary">
+            <h2>Summary</h2>
+            <p><strong>{hours.toFixed(2)}h</strong> recorded work · <strong>{MONEY.format(pay)}</strong> payroll estimate</p>
+            <p>{records.length} clock {records.length === 1 ? "record" : "records"} · {manuals.length} manual {manuals.length === 1 ? "record" : "records"}</p>
+            <small>Open clocks and pending or conflicting manual records do not add payable time. Unmatched clocks show elapsed time but do not add an estimated wage here.</small>
+          </section>
+          <section className={styles.panel} aria-label="Attendance records">
+            <h2>Attendance Records</h2>
+            {!records.length && !manuals.length && <p>No attendance in this date range and employee filter.</p>}
+            <ul className={styles.shiftList}>
+              {records.map(({ clock, shift, hours }) => <li key={`clock-${clock.id}`} className={styles.workCard} id={shift ? `shift-${shift.id}` : undefined}>
+                <strong>{name(clock.staff_id)} · {clock.device_tag === "MANUAL_CREATE" ? "Legacy manual clock" : "Device clock"}</strong>
+                <span>Recorded: {showTime(clock.clock_in_at)} – {showTime(clock.clock_out_at)}</span>
+                {(clock.adjusted_clock_in_at || clock.adjusted_clock_out_at) && <span>Adjusted: {showTime(clock.adjusted_clock_in_at)} – {showTime(clock.adjusted_clock_out_at)}</span>}
+                {!clock.clock_out_at && !clock.adjusted_clock_out_at && <span>Open clock</span>}
+                <small>{shift ? `Roster reference: ${showTime(shift.shift_start)} – ${showTime(shift.shift_end)}${shift.parent_shift_id ? " · Cover shift" : ""}` : "No matching roster shift"} · {hours.toFixed(2)}h</small>
+                {shift?.covered_by_staff_id && <small>Covered by {name(shift.covered_by_staff_id)}</small>}
+                {shift?.cover_note && <small>{shift.cover_note}</small>}
+                <details>
+                  <summary>Adjust Clock</summary>
+                  <div className={styles.controls}>
+                    <label>Adjusted in <input type="datetime-local" value={edits[clock.id]?.start ?? inputTime(clock.adjusted_clock_in_at ?? clock.clock_in_at)}
+                      disabled={loading} onChange={e => setEdits(value => ({ ...value, [clock.id]: { ...value[clock.id], start: e.target.value } }))} /></label>
+                    <label>Adjusted out <input type="datetime-local" value={edits[clock.id]?.end ?? inputTime(clock.adjusted_clock_out_at ?? clock.clock_out_at)}
+                      disabled={loading} onChange={e => setEdits(value => ({ ...value, [clock.id]: { ...value[clock.id], end: e.target.value } }))} /></label>
+                    {shift && <button type="button" disabled={loading} onClick={() => setEdits(value => ({ ...value, [clock.id]: {
+                      start: inputTime(shift.shift_start), end: inputTime(shift.shift_end),
+                    } }))}>Use Roster Time</button>}
+                    <button type="button" disabled={loading} onClick={() => saveAdjustment(clock)}>Save Adjustment</button>
+                    {clock.adjusted_at && <button type="button" disabled={loading} onClick={() => saveAdjustment(clock, true)}>Clear Adjustment</button>}
                   </div>
-                );
+                </details>
+              </li>)}
+              {manuals.map(row => {
+                const conflict = hasClockConflict(row, data?.clocks ?? []);
+                const paid = approved.find(item => item.row.id === row.id);
+                return <li className={styles.workCard} key={`manual-${row.id}`}>
+                  <strong>{name(row.staff_id)} · Manual — no device clock</strong>
+                  <span>{showTime(row.actual_start_at)} – {showTime(row.actual_end_at)}</span>
+                  <small>Reason: {row.reason_note}</small>
+                  <small>Entered by {name(row.created_by)} · {showTime(row.created_at)}</small>
+                  {row.status === "READY" && row.reviewed_by && <small>Reviewed by {name(row.reviewed_by)} · {showTime(row.reviewed_at)}</small>}
+                  <small>{conflict ? "Clock conflict — not counted again" : paid ? `Approved · ${paid.hours.toFixed(2)}h` :
+                    row.status === "NEEDS_REVIEW" ? "Needs review · not included in payroll" : "Pay details unavailable"}</small>
+                  {row.status === "NEEDS_REVIEW" && <button type="button" className={styles.primary}
+                    disabled={loading || conflict} onClick={() => approve(row)}>Approve Work Record</button>}
+                </li>;
               })}
-            </div>
-          </div>
-        )}
-
-        <div
-          style={{
-            border: `1px solid ${BORDER}`,
-            borderRadius: 18,
-            background: CARD_BG,
-            padding: 18,
-            marginBottom: 16,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-          }}
-        >
-          <div style={{ marginBottom: 14 }}>
-            <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Summary</h2>
-            <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-              Payroll time rule: <b>Status</b> → <b>Leave</b> → <b>Adjusted</b> → <b>Raw clock</b> → <b>Roster</b>.
-            </div>
-          </div>
-
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-            {infoCard("Total hours", `${overallSummary.totalHours.toFixed(2)}h`, WAK_BLUE)}
-            {infoCard("Total pay", money(overallSummary.totalPay), WAK_RED)}
-            {infoCard("Rows", String(rows.length))}
-          </div>
-        </div>
-
-        <div
-          style={{
-            border: `1px solid ${BORDER}`,
-            borderRadius: 18,
-            background: CARD_BG,
-            padding: 18,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-          }}
-        >
-          <div style={{ marginBottom: 14 }}>
-            <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Adjustment Table</h2>
-            <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-              Each row represents one shift. Raw clock is matched to that shift.
-            </div>
-          </div>
-
-          <div
-            style={{
-              overflowX: "auto",
-              border: `1px solid ${BORDER}`,
-              borderRadius: 14,
-              maxHeight: "70vh",
-            }}
-          >
-            <table
-              style={{
-                width: "100%",
-                borderCollapse: "separate",
-                borderSpacing: 0,
-                minWidth: 10,
-              }}
-            >
-              <thead>
-                <tr>
-                  {["Staff", "Shift", "Status", "Raw Clock", "Adjustment", "Hour", "Alert", "Actions"].map((head, idx, arr) => (
-                    <th
-                      key={head}
-                      style={{
-                        textAlign: "left",
-                        padding: "8px 8px",
-                        borderBottom: `1px solid ${BORDER}`,
-                        borderRight: idx < arr.length - 1 ? `1px solid ${GRID}` : undefined,
-                        color: MUTED,
-                        fontSize: 12,
-                        background: "#FAFAFA",
-                        whiteSpace: "nowrap",
-                        position: "sticky",
-                        top: 0,
-                        zIndex: 2,
-                      }}
-                    >
-                      {head}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-
-              <tbody>
-                {rows.map((r) => {
-                  const shift = r.shift;
-                  const clock = r.clock;
-                  const clockId = clock?.id ?? null;
-                  const hasClock = !!clockId;
-
-                  const adjustedInValue = clock
-                    ? editIn[clockId!] ?? toLocalInputValue(clock.adjusted_clock_in_at)
-                    : "";
-                  const adjustedOutValue = clock
-                    ? editOut[clockId!] ?? toLocalInputValue(clock.adjusted_clock_out_at)
-                    : "";
-
-                  const sourceBadge =
-                    r.payroll.source === "ADJUSTED"
-                      ? badge("ADJUSTED", { kind: "blue" })
-                      : r.payroll.source === "RAW"
-                      ? badge("RAW", { kind: "green" })
-                      : r.payroll.source === "ROSTER"
-                      ? badge("ROSTER", { kind: "gray" })
-                      : r.payroll.source === "LEAVE"
-                      ? badge("LEAVE", { kind: "purple" })
-                      : r.payroll.source === "STATUS"
-                      ? badge("STATUS", { kind: "purple" })
-                      : badge(String(r.payroll.source), { kind: "gray" });
-
-                  return (
-                    <tr
-                      key={shift.id}
-                      id={`shift-${shift.id}`}
-                      style={{
-                        background: getRowBackground(r.alerts, shift.shift_status),
-                      }}
-                    >
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          borderRight: `1px solid ${GRID}`,
-                          verticalAlign: "top",
-                          minWidth: 80,
-                        }}
-                      >
-                        <div style={{ fontWeight: 700, color: TEXT }}>{staffLabel(shift.staff_id)}</div>
-                        {!isStaffActive(shift.staff_id) ? (
-                          <div style={{ marginTop: 5 }}>{badge("INACTIVE", { kind: "red" })}</div>
-                        ) : null}
-                        <div style={{ fontSize: 11, color: MUTED, marginTop: 2 }}>
-                          {payClassLabel(r.payroll.payClass)}
-                        </div>
-                      </td>
-
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          borderRight: `1px solid ${GRID}`,
-                          verticalAlign: "top",
-                          minWidth: 150,
-                        }}
-                      >
-                        <div style={{ fontWeight: 700, color: TEXT }}>{fmtAU(shift.shift_start)}</div>
-                        <div style={{ fontSize: 12, color: TEXT, marginTop: 6, fontWeight: 700 }}>To</div>
-                        <div style={{ fontWeight: 700, color: TEXT, marginTop: 6 }}>{fmtAU(shift.shift_end)}</div>
-                      </td>
-
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          borderRight: `1px solid ${GRID}`,
-                          verticalAlign: "top",
-                          minWidth: 110,
-                        }}
-                      >
-                        <div style={{ marginBottom: 8 }}>{statusBadge(shift.shift_status)}</div>
-
-                        {shift.parent_shift_id ? (
-                          <div style={{ marginBottom: 8 }}>{badge("COVERING SHIFT", { kind: "green" })}</div>
-                        ) : null}
-
-                        {shift.covered_by_staff_id ? (
-                          <div style={{ fontSize: 11, color: MUTED, marginBottom: 8 }}>
-                            Covered by <b style={{ color: TEXT }}>{historicalStaffLabel(shift.covered_by_staff_id)}</b>
-                          </div>
-                        ) : null}
-
-                        <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Change</div>
-                        <select
-                          value={normalizeShiftStatus(shift.shift_status)}
-                          onChange={(e) => updateShiftStatus(shift.id, e.target.value as ShiftStatus)}
-                          disabled={loading}
-                          style={inputStyle("100%")}
-                        >
-                          <option value="SCHEDULED">Scheduled</option>
-                          <option value="WORKED">Worked</option>
-                          <option value="ABSENT">Absent</option>
-                          <option value="COVERED">Covered</option>
-                          <option value="CANCELLED">Cancelled</option>
-                        </select>
-
-                        {normalizeShiftStatus(shift.shift_status) === "COVERED" ? (
-                          <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8 }}>
-                            <div>
-                              <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Covered by</div>
-                              <select
-                                value={getDefaultCoverStaffId(shift, r.coverClock)}
-                                onChange={(e) => setCoverStaffByShift((p) => ({ ...p, [shift.id]: e.target.value }))}
-                                disabled={loading}
-                                style={inputStyle("100%")}
-                              >
-                                <option value="">Select staff</option>
-                                {activeStaffOptions
-                                  .filter((s) => s.id !== shift.staff_id)
-                                  .map((s) => (
-                                    <option key={s.id} value={s.id}>
-                                      {s.name}
-                                    </option>
-                                  ))}
-                              </select>
-                            </div>
-
-                            <div>
-                              <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Note</div>
-                              <input
-                                value={coverNoteByShift[shift.id] ?? shift.cover_note ?? ""}
-                                onChange={(e) => setCoverNoteByShift((p) => ({ ...p, [shift.id]: e.target.value }))}
-                                disabled={loading}
-                                placeholder="Optional note"
-                                style={inputStyle("100%")}
-                              />
-                            </div>
-                          </div>
-                        ) : null}
-                      </td>
-
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          borderRight: `1px solid ${GRID}`,
-                          verticalAlign: "top",
-                          minWidth: 150,
-                        }}
-                      >
-                        {!clock ? (
-                          <div style={{ color: MUTED, fontSize: 12 }}>No clock</div>
-                        ) : (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                            <div>
-                              <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Raw In</div>
-                              <div style={{ color: TEXT, fontWeight: 700 }}>
-                                {clock.clock_in_at ? fmtAU(clock.clock_in_at) : "—"}
-                              </div>
-                            </div>
-
-                            <div>
-                              <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Raw Out</div>
-                              <div style={{ color: TEXT, fontWeight: 700 }}>
-                                {clock.clock_out_at ? fmtAU(clock.clock_out_at) : "—"}
-                              </div>
-                            </div>
-                          </div>
-                        )}
-                      </td>
-
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          borderRight: `1px solid ${GRID}`,
-                          verticalAlign: "top",
-                          minWidth: 190,
-                        }}
-                      >
-                        {!hasClock ? (
-                          <div style={{ color: MUTED, fontSize: 12 }}>No clock to adjust.</div>
-                        ) : (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                            <div>
-                              <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Adjusted In</div>
-                              <input
-                                type="datetime-local"
-                                value={adjustedInValue}
-                                onChange={(e) => setEditIn((p) => ({ ...p, [clockId!]: e.target.value }))}
-                                style={inputStyle("100%")}
-                              />
-                            </div>
-
-                            <div>
-                              <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Adjusted Out</div>
-                              <input
-                                type="datetime-local"
-                                value={adjustedOutValue}
-                                onChange={(e) => setEditOut((p) => ({ ...p, [clockId!]: e.target.value }))}
-                                style={inputStyle("100%")}
-                              />
-                            </div>
-
-                            {clock?.adjusted_clock_in_at || clock?.adjusted_clock_out_at ? (
-                              <div style={{ fontSize: 11, color: WAK_BLUE, fontWeight: 700 }}>
-                                Adjusted time saved
-                              </div>
-                            ) : (
-                              <div style={{ fontSize: 11, color: MUTED }}>
-                                No adjustment saved
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </td>
-
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          borderRight: `1px solid ${GRID}`,
-                          verticalAlign: "top",
-                          minWidth: 50,
-                        }}
-                      >
-                        <div style={{ marginBottom: 8 }}>{sourceBadge}</div>
-
-                        <div style={{ fontSize: 11, color: MUTED, marginBottom: 4 }}>Hours</div>
-                        <div style={{ fontWeight: 800, color: TEXT }}>{r.payroll.hours.toFixed(2)}h</div>
-                      </td>
-
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          borderRight: `1px solid ${GRID}`,
-                          verticalAlign: "top",
-                          minWidth: 90,
-                        }}
-                      >
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          {r.alerts.length === 0 ? (
-                            badge("OK", { kind: "green" })
-                          ) : (
-                            <>
-                              {r.alerts.map((a, idx) => (
-                                <div key={idx}>{badge(a.label, { kind: a.kind })}</div>
-                              ))}
-
-                              {r.coverClock && (
-                                <div style={{ fontSize: 11, color: MUTED, lineHeight: 1.4 }}>
-                                  Likely cover / unrostered clock: <b style={{ color: TEXT }}>{staffLabel(r.coverClock.staff_id)}</b>
-                                </div>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </td>
-
-                      <td
-                        style={{
-                          padding: "8px 8px",
-                          borderBottom: `1px solid ${BORDER}`,
-                          verticalAlign: "top",
-                          minWidth: 150,
-                        }}
-                      >
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          {!hasClock ? (
-                            actionButton("Create Clock", () => createClockForShift(shift), {
-                              disabled: loading,
-                            })
-                          ) : (
-                            <>
-                              {actionButton("Save Time", () => saveAdjustment(clockId!), {
-                                primary: true,
-                                disabled: loading,
-                              })}
-
-                              {actionButton("Clear Adjustment", () => clearAdjustment(clockId!), {
-                                disabled: loading,
-                              })}
-
-                              {actionButton("Set to roster", () => setToRoster(clockId!, shift), {
-                                disabled: loading,
-                              })}
-                            </>
-                          )}
-
-                          {normalizeShiftStatus(shift.shift_status) === "COVERED"
-                            ? actionButton("Create Cover Shift", () => createCoverShiftForRow(shift, r.coverClock), {
-                                primary: true,
-                                disabled: loading || !getDefaultCoverStaffId(shift, r.coverClock),
-                              })
-                            : null}
-                          {!shift.parent_shift_id && ["SCHEDULED", "COVERED"].includes(normalizeShiftStatus(shift.shift_status)) &&
-                            actionButton("部分替班", () => setCoverShift(shift), { disabled: loading })}
-
-                          {actionButton("Delete shift", () => deleteShift(shift.id), {
-                            danger: true,
-                            disabled: loading,
-                          })}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-
-                {rows.length === 0 && (
-                  <tr>
-                    <td
-                      colSpan={8}
-                      style={{
-                        padding: 14,
-                        color: "#9CA3AF",
-                        borderBottom: `1px solid ${BORDER}`,
-                      }}
-                    >
-                      No shifts found in this date range.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          <div style={{ marginTop: 16, fontSize: 12, color: MUTED }}>
-            Use <b>Create Cover Shift</b> for a real cover, or use the <b>Unrostered Staff Detected</b> section when someone was called in extra.
-          </div>
-        </div>
-      </div>
+            </ul>
+          </section>
+          {missing.length > 0 && <details className={styles.panel}>
+            <summary>Roster References · {missing.length} without an attendance record</summary>
+            <p>Planned times are not recorded attendance.</p>
+            <ul className={styles.shiftList}>{missing.map(shift => <li key={shift.id} className={styles.workCard} id={`shift-${shift.id}`}>
+              <strong>{name(shift.staff_id)}</strong>
+              <span>{showTime(shift.shift_start)} – {showTime(shift.shift_end)}</span>
+              {shift.parent_shift_id ? <small>Cover shift — check the roster relationship before adding a record.</small> :
+                <button type="button" disabled={loading || data?.manual === null}
+                  onClick={() => setManual({ date: melbourneDate(Date.parse(shift.shift_start)), shift })}>Add Missing Work</button>}
+            </li>)}</ul>
+          </details>}
+        </>}
+      </>}
+      {manual && <ManualWorkDialog date={manual.date}
+        staff={manual.shift ? [{ id: manual.shift.staff_id, name: name(manual.shift.staff_id) }] : staff}
+        initialStaff={manual.shift?.staff_id ?? (staff.some(person => person.id === filter) ? filter : undefined)}
+        shift={manual.shift ? { id: manual.shift.id, start: melbourneTime(Date.parse(manual.shift.shift_start)),
+          end: melbourneTime(Date.parse(manual.shift.shift_end)) } : undefined}
+        onClose={() => setManual(undefined)} onSave={date => {
+          setNotice("Manual work saved for review.");
+          if (date < range.start || date > range.end) {
+            if (mayDiscard()) { setEdits({}); setRange({ mode: "day", ...clockDates(date, "day") }); }
+          } else { void load(); }
+        }} />}
     </div>
-  );
+  </main>;
 }
