@@ -1,5 +1,5 @@
 import type { Draft, selectedLines } from "./model";
-import type { SupplierProfile } from "./delivery";
+import { supplierOrderingContact, type SupplierProfile } from "./delivery.ts";
 
 export type OrderEmailTemplate = {
   recipient?: string; contact?: string; subject?: string; body?: string;
@@ -61,7 +61,7 @@ export function makeOrderEmail(supplier: string, draft: Draft, lines: Lines, pro
   const items = orderEmailItems(lines, includePrices);
   const itemSection = [items, draft.specialRequest?.position !== "end" ? draft.specialRequest?.confirmedEnglish : undefined].filter(Boolean);
   const parts = template?.itemsPosition === "before_details" ? [...itemSection, details] : [details, ...itemSection];
-  const recipient = template?.recipient || profile?.email || "";
+  const recipient = template?.recipient || supplierOrderingContact(profile, "email") || "";
   return {
     recipient, subject: heading, includePrices, fromEmail: template?.fromEmail, cc: template?.cc,
     body: [replace(template?.salutation?.trim() || `Hello ${template?.contact || profile?.contact || "team"},`),

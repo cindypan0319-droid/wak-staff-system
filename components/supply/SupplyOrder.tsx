@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Product } from "../../lib/supply/catalog";
 import { decimal, decimalText, emptyDraft, estimate, key, lineSubtotal, money, priceFor, quantity, selectedLines, snapshot, type Data, type Draft } from "../../lib/supply/model";
-import { deliveryCutoffAt, minimumOrderBlocks, orderRuleMessages, requestedDeliveryIssue } from "../../lib/supply/delivery";
+import { deliveryCutoffAt, minimumOrderBlocks, orderRuleMessages, requestedDeliveryIssue, supplierOrderingContact } from "../../lib/supply/delivery";
 import { draftSaveIssue } from "../../lib/supply/draft-review";
 import { load } from "../../lib/supply/local-store";
 import { emailCopiesValid, emailFingerprint, insertEmailRequest, makeOrderEmail, missingEmailDetails, orderEmailItems, orderReference, templateAddressValid,
@@ -400,8 +400,10 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     <details className={styles.orderHelp}><summary>复制清单与其他下单方式</summary>
       <div className={styles.actions}>
         <button type="button" disabled={busy || cannotOrder} onClick={() => void copy()}>复制清单</button>
-        {savedMethod?.url && <button type="button" disabled={busy || cannotOrder} onClick={() => void verifyOrdering().then(current => {
-          const url = new URL(current.methods[methodKey].url);
+        {supplierOrderingContact(savedMethod, "url") && <button type="button" disabled={busy || cannotOrder} onClick={() => void verifyOrdering().then(current => {
+          const website = supplierOrderingContact(current.methods[methodKey], "url");
+          if (!website) throw new Error("供应商订购网站已更新，请刷新后再试。");
+          const url = new URL(website);
           if (!["https:", "http:"].includes(url.protocol)) throw new Error("请核对供应商的订购网站。");
           window.open(url, "_blank", "noopener,noreferrer");
         }).catch(error => onStatus(error.message))}>打开供应商网站 ↗</button>}

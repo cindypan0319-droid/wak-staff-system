@@ -9,6 +9,7 @@ import { referenceCandidates, updateReferencePrices } from "../lib/supply/refere
 import { parsePriceText, readPriceTable } from "../lib/supply/price-list.ts";
 import { purchaseUnitLabel } from "../lib/supply/unit-label.ts";
 import { prepareWorkspaceWrite } from "../lib/supply/store-validation.ts";
+import { supplierSettingsIssues, supplierSettingsReport } from "../lib/supply/supplier-settings.ts";
 import { invoiceOrderCandidates, invoiceOrderDiff, invoiceOrderReviewError } from "../lib/supply/invoice-orders.ts";
 import { mockInvoiceOcr, recognizePdfText } from "../lib/supply/recognition.ts";
 import { conflictingDrafts, restoreDraft, storeInventory, transferStore } from "../lib/supply/stores.ts";
@@ -25,6 +26,49 @@ const manualInput = {
   id: "1a6fac0c-8dd2-4d60-abfe-3dcadaeb6bca", supplier: "Demo supplier", code: "MAN-01", name: "Teriyaki sauce",
   pack: "750 mL", unit: "BTL", step: "0.5", amount: "", currency: "AUD", basis: "net", effective: "", inactive: false,
 };
+
+test("legacy supplier summary preserves two-day midnight, blank lead, quantity and dormant AUD/GST terms", () => {
+  const profile = { url: "", note: "", cadence: "on_demand", lead: "", dayType: "business",
+    cutoff: { mode: "relative", daysBefore: "2", time: "00:00", weekday: 1 }, minQuantity: "10", minUnit: "CTN",
+    minQuantityScope: "order", amountCurrency: "AUD", amountBasis: "net" };
+  const now = new Date("2026-12-01T03:00:00Z");
+  const report = supplierSettingsReport(profile, [], now);
+  assert.match(report.schedule, /另约/);
+  assert.match(report.example, /2026-12-04（周五）.*2026-12-02（周三） 00:00 起/);
+  assert.match(report.quantity, /整单至少 10 CTN（箱）/);
+  assert.match(report.savedAmountTerms, /AUD、不含 GST/);
+  assert.ok(report.pending.some(item => item.includes("提前期天数")));
+  assert.deepEqual(supplierSettingsIssues(profile), {});
+  assert.equal(requestedDeliveryIssue(profile, "2026-12-04", new Date("2026-12-01T12:59:00Z")), null);
+  assert.match(requestedDeliveryIssue(profile, "2026-12-04", new Date("2026-12-01T13:00:00Z")), /已过截单/);
+  assert.equal(profile.cutoff.daysBefore, "2");
+  const partialCutoff = { ...profile, cutoff: { ...profile.cutoff, time: "14:" } };
+  assert.equal(deliveryCutoffAt(partialCutoff, "2026-12-04"), null);
+  assert.match(supplierSettingsReport(partialCutoff, [], now).example, /截单时间尚不能算出/);
+});
+
+test("confirmed repeating weeks and scope use only exact purchase units; freight and explicit no minimum remain separate", () => {
+  const profile = { url: "", note: "", cadence: "fortnightly", repeatWeeks: 3, days: [5], anchor: "2026-12-04",
+    cutoff: { mode: "day_before_end", daysBefore: "", weekday: -1, time: "" }, minimumMode: "quantity", minQuantity: "10", minUnit: "CTN",
+    minQuantityScope: "group", minProductIds: ["boxed", "boxed-2"], minimum: "900", amountCurrency: "AUD", amountBasis: "net",
+    freightMode: "charged", freight: "20", freeAt: "200", freightBasis: "gross", freightCurrency: "NZD" };
+  const day = new Date("2026-12-01T03:00:00Z");
+  assert.equal(requestedDeliveryIssue(profile, "2026-12-04", day), null);
+  assert.match(requestedDeliveryIssue(profile, "2026-12-18", day), /周期/);
+  assert.equal(requestedDeliveryIssue(profile, "2026-12-25", day), null);
+  const priced = { amount: "12", currency: "AUD", basis: "net", effective: null };
+  const line = (id, qty, unit) => ({ id, qty, unit, step: "1", price: priced, issues: [] });
+  const draft = [line("boxed", "8", "CTN"), line("other", "30", "CTN"), line("bag", "200", "BAG")];
+  assert.match(minimumOrderBlocks(profile, draft, "2026-12-04", day, "zh")[0], /当前 8/);
+  assert.deepEqual(minimumOrderBlocks(profile, [...draft, line("boxed-2", "2", "CTN")], "", day), []);
+  assert.deepEqual(minimumOrderBlocks({ ...profile, minimumMode: "none" }, draft, "", day), []);
+  assert.match(supplierSettingsReport({ ...profile, minimumMode: "none" }, [], day).minimumNote, /不设最低/);
+  assert.match(supplierSettingsReport({ ...profile, minimumMode: "unknown" }, [], day).minimumNote, /暂不确定/);
+  const hints = orderRuleMessages(profile, draft, "", day);
+  assert.ok(hints.some(hint => hint.includes("free-freight threshold")));
+  assert.deepEqual(supplierSettingsIssues({ ...profile, minUnit: "", email: "x@", orderChannels: ["email"] }),
+    { email: "邮箱格式不正确，请核对地址。", minUnit: "请选择最低数量单位。" });
+});
 
 test("save before leaving keeps existing drafts, saves all edited suppliers, and rejects invalid edits atomically", () => {
   const data = emptyData(), store = "MOOROOLBARK";
