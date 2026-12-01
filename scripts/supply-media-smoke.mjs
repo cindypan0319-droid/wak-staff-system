@@ -326,6 +326,7 @@ try {
   await ready(manualCard().getByText("蓝色瓶盖，放在清洁柜"));
   await assertImage(page, manualImage.name, manualCard());
 
+  await button(page, "生成订购邮件 / Generate order email").click();
   await button(page, "Mark as ordered").click();
   await text(page, "采购快照已保存");
   await editProduct(page, manualSku, true);

@@ -5,6 +5,7 @@ import { assertWorkspaceManifest, object, shortText } from "../../../lib/supply/
 import { prepareWorkspaceWrite, WorkspaceConflict, accountingState } from "../../../lib/supply/store-validation";
 import { invoiceOrderReviewError } from "../../../lib/supply/invoice-orders";
 import { reconciliation, reconciliationNotes } from "../../../lib/supply/model";
+import { PRICE_BATCH_LIMIT, ReferencePriceError, updateReferencePrices, type ReferencePriceInput } from "../../../lib/supply/reference-prices";
 
 export const config = { api: { bodyParser: { sizeLimit: "2mb" } } };
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -16,6 +17,27 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (!object(req.body)) return res.status(400).end();
     if (req.method === "POST") {
       if (snapshot.role !== "OWNER") return res.status(403).end();
+      if (req.body.operation === "reference-prices") {
+        if (req.body.version !== snapshot.version) return res.status(409).json({ error: "其他设备已更新。请刷新后重新核对价格。" });
+        const { rows, source, confirmed } = req.body;
+        if (confirmed !== true || !Array.isArray(rows) || rows.length < 1 || rows.length > PRICE_BATCH_LIMIT ||
+          !object(source) || (source.kind !== "manual" && source.kind !== "list") || !shortText(source.label, 180) ||
+          !rows.every((row): row is ReferencePriceInput => object(row) && shortText(row.productId, 2000) &&
+            shortText(row.amount, 15) && shortText(row.unit, 40) && shortText(row.currency, 3) &&
+            (row.basis === "net" || row.basis === "gross") && shortText(row.effective, 10))) {
+          return res.status(400).json({ error: "价格审核资料不完整，请重新核对。" });
+        }
+        const changes = updateReferencePrices(accountingState(snapshot.manifest.state), snapshot.store, rows, { kind: source.kind, label: source.label }, actor, new Date());
+        const candidate = { ...snapshot.manifest, state: { ...snapshot.manifest.state, ...changes } };
+        if (new TextEncoder().encode(JSON.stringify(candidate)).length > 1800000)
+          return res.status(422).json({ error: "采购资料接近容量上限，未修改价格或历史。" });
+        const saved = await serverSupabaseAdmin.rpc("wak_supply_save", { p_actor: actor, p_expected: snapshot.version, p_manifest: candidate,
+          p_import: false, p_owner_required: true });
+        if (saved.error?.code === "40001") return res.status(409).json({ error: "其他设备已更新。请刷新后重新核对价格。" });
+        if (saved.error?.code === "42501") return res.status(403).end();
+        if (saved.error) return res.status(422).json({ error: "价格保存失败；已有价格与历史未修改。" });
+        return res.status(200).json(saved.data);
+      }
       if (req.body.version !== snapshot.version) return res.status(409).json({ error: "Reload to see the current invoice review." });
       if (!shortText(req.body.documentId, 200) || req.body.confirmed !== true) return res.status(400).end();
       const state = accountingState(snapshot.manifest.state);
@@ -48,6 +70,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     if (result.error) return res.status(422).json({ error: "The database rejected the procurement save. Earlier records are unchanged." });
     return res.status(200).json(result.data);
   } catch (error) {
+    if (error instanceof ReferencePriceError) return res.status(422).json({ error: error.message });
     if (error instanceof WorkspaceConflict) return res.status(409).json({ error: error.message });
     return res.status(503).json({ error: "Procurement could not save or verify this request. No existing costs were changed." });
   }

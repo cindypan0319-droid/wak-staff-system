@@ -69,6 +69,21 @@ export function assertWorkspaceManifest(value: unknown): asserts value is Worksp
     throw new Error("Required procurement data is missing.");
   }
   if (!Array.isArray(state.invoices)) throw new Error("Invalid invoice list.");
+  if (state.referencePriceHistory !== undefined && (!Array.isArray(state.referencePriceHistory) || state.referencePriceHistory.length > 5000))
+    throw new Error("Invalid reference price history.");
+  for (const draft of Object.values(state.draft as Record<string, unknown>)) {
+    if (!object(draft)) throw new Error("Invalid draft.");
+    if (draft.specialRequest !== undefined && (!object(draft.specialRequest) || !shortText(draft.specialRequest.chinese, 1500) ||
+      !shortText(draft.specialRequest.english, 1500) ||
+      (draft.specialRequest.confirmedEnglish !== undefined && !shortText(draft.specialRequest.confirmedEnglish, 1500)) ||
+      (draft.specialRequest.confirmedChinese !== undefined && !shortText(draft.specialRequest.confirmedChinese, 1500)) ||
+      (draft.specialRequest.position !== undefined && !["items", "end"].includes(String(draft.specialRequest.position))))) throw new Error("Invalid draft special request.");
+    if (draft.orderEmail !== undefined && (!object(draft.orderEmail) || !shortText(draft.orderEmail.key, 200000) ||
+      !object(draft.orderEmail.value) || !shortText(draft.orderEmail.value.subject, 500) || !shortText(draft.orderEmail.value.body, 60000) ||
+      !shortText(draft.orderEmail.value.recipient, 300) || typeof draft.orderEmail.value.includePrices !== "boolean" ||
+      (draft.orderEmail.value.cc !== undefined && !shortText(draft.orderEmail.value.cc, 300)) ||
+      (draft.orderEmail.value.fromEmail !== undefined && !shortText(draft.orderEmail.value.fromEmail, 300)))) throw new Error("Invalid draft email.");
+  }
   for (const invoice of state.invoices) {
     if (!object(invoice) || !shortText(invoice.id, 200) || !Array.isArray(invoice.lines) || !Array.isArray(invoice.audit)) throw new Error("Invalid invoice entry.");
     if (invoice.file !== undefined) checkAsset(invoice.file, false);

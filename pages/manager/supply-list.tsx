@@ -1,6 +1,6 @@
 import type { GetServerSideProps } from "next";
 import Head from "next/head";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { readCatalog, type Catalog } from "../../lib/supply/catalog";
 import { allowSupplyDemo } from "../../lib/supply/demo-access";
 import { load, save } from "../../lib/supply/local-store";
@@ -16,6 +16,7 @@ import { FullBackup } from "../../components/supply/FullBackup";
 import { SupplyAccess } from "../../components/supply/SupplyAccess";
 import { sharedSupplyStore, type SharedSupplyStore } from "../../lib/supply/shared-store";
 import { draftsBeforeLeaving } from "../../lib/supply/draft-review";
+import { updateReferencePrices, type ReferencePriceInput, type ReferencePriceSource } from "../../lib/supply/reference-prices";
 import { LocalDialog } from "../../components/supply/PhotoGallery";
 import styles from "../../styles/Supply.module.css";
 
@@ -58,6 +59,8 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState(false);
   const [draftEdits, setDraftEdits] = useState<Record<string, Draft>>({});
+  const [draftSaving, setDraftSaving] = useState(false);
+  const [draftFailure, setDraftFailure] = useState("");
   const [from, setFrom] = useState("");
   const [through, setThrough] = useState("");
   const [sourceStore, setSourceStore] = useState("");
@@ -88,7 +91,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
       .catch(error => { if (mounted) setReadError(error instanceof Error ? error.message : "Could not open procurement data."); });
     return () => { mounted = false; };
   }, [adapter]);
-  async function commit(next: Data, message: string, importing = false) {
+  const commit = useCallback(async (next: Data, message: string, importing = false) => {
     if (active.current || !data) return false;
     active.current = true;
     setBusy(true);
@@ -105,7 +108,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
       setStatus(`Save failed. ${error instanceof Error ? error.message : "Your inputs are still on screen."}`);
       return false;
     } finally { active.current = false; setBusy(false); }
-  }
+  }, [adapter, data]);
   async function linkInvoice(id: string, reason: string) {
     if (!adapter || !data || active.current) return false;
     active.current = true; setBusy(true); setStatus("Checking existing WAK invoice…");
@@ -124,6 +127,42 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const oldStores = storedStores.filter(([code]) => code !== STORE);
   const conflicts = data && sourceStore ? conflictingDrafts(data, sourceStore) : [];
   const draft = draftEdits[scope] ?? data?.draft[scope] ?? emptyDraft();
+  useEffect(() => {
+    if (!adapter || !storeId || !data || !hasUnsavedDraft || busy || leaveOpen || draftFailure) return;
+    const captured = draftEdits;
+    const timer = window.setTimeout(async () => {
+      if (active.current) return;
+      let next: Data;
+      try { next = draftsBeforeLeaving(data, storeId, captured); }
+      catch (error) { setDraftFailure((error as Error).message); return; }
+      setDraftSaving(true);
+      if (await commit(next, "草稿已自动保存。")) {
+        setDraftEdits(current => Object.fromEntries(Object.entries(current).filter(([id, value]) => value !== captured[id])));
+      } else setDraftFailure("自动保存失败，修改仍在页面上。请先核对提示再手动保存；其他设备的版本不会被覆盖。");
+      setDraftSaving(false);
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [adapter, storeId, data, hasUnsavedDraft, busy, leaveOpen, draftFailure, draftEdits, commit]);
+
+  function editDraft(value: Draft) {
+    setDraftEdits(previous => ({ ...previous, [scope]: value }));
+    // A corrected validation error can resume autosave. Connection/version failures require explicit retry.
+    setDraftFailure(current => current.startsWith("自动保存失败") ? current : "");
+  }
+  async function reviewPrices(rows: ReferencePriceInput[], source: ReferencePriceSource, expectedVersion: number) {
+    if (!data || busy || active.current || data.version !== expectedVersion) throw new Error("资料已更新，请关闭价格面板后重新预览。");
+    if (!adapter) {
+      const changes = updateReferencePrices(data, storeId, rows, source, "本机演示", new Date());
+      if (!await commit({ ...data, ...changes }, "参考价格已更新。")) throw new Error("价格保存失败，现有资料未修改。");
+      return;
+    }
+    if (remote?.role !== "OWNER") throw new Error("只有店主可确认价格更新。");
+    active.current = true; setBusy(true);
+    try {
+      const result = await adapter.reviewPrices(rows, source, expectedVersion);
+      setRemote(result); setData(result.data); setStatus("参考价格已更新，历史订单未修改。");
+    } finally { active.current = false; setBusy(false); }
+  }
   const extraTabs = [
     ["Stock & Reorder", "库存与补货"],
     adapter ? ["Cost Reconciliation", "成本核对"] : ["Cost Preview", "成本预览"],
@@ -260,8 +299,11 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
         {tab === "Supply List" && storeId && suppliers.includes(supplier) &&
           <SupplyOrder key={scope} data={data} store={storeId} supplier={supplier} draft={draft} dirty={!!draftEdits[scope]} busy={busy} commit={commit} onStatus={setStatus}
             shared={!!adapter} readVersion={adapter?.version} role={remote?.role} onAdd={() => setAdding(true)} status={status}
-            onEdit={value => setDraftEdits(previous => ({ ...previous, [scope]: value }))}
-            onSaved={() => setDraftEdits(previous => { const result = { ...previous }; delete result[scope]; return result; })} />}
+            draftSaving={draftSaving} draftFailure={draftFailure} onReviewPrices={reviewPrices}
+            onEdit={editDraft} onSaved={() => {
+              setDraftFailure("");
+              setDraftEdits(previous => { const result = { ...previous }; delete result[scope]; return result; });
+            }} />}
         {tab === "Invoices" && storeId && suppliers.includes(supplier) &&
           <InvoiceReview key={scope} data={data} store={storeId} supplier={supplier} busy={busy} commit={commit} onStatus={setStatus}
             sharedRole={remote?.role} invoiceLinks={remote?.links} onLinkExisting={adapter ? linkInvoice : undefined} />}

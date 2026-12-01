@@ -3,7 +3,7 @@ import { DAYS, profileSummary, type Cutoff, type SupplierProfile } from "../../l
 import { decimal, validDate } from "../../lib/supply/model";
 import styles from "../../styles/Supply.module.css";
 import type { Product } from "../../lib/supply/catalog";
-import { emailTemplateFields } from "../../lib/supply/order-email";
+import { SupplierEmailTemplate } from "./SupplierEmailTemplate";
 
 const emptyCutoff: Cutoff = { mode: "relative", daysBefore: "", weekday: 1, time: "" };
 const shortDay = (value: string) => /^\d{1,2}$/.test(value);
@@ -14,7 +14,7 @@ function conciseRules(profile?: SupplierProfile) {
     profile.days?.length ? `${profile.cadence === "fortnightly" ? "隔周" : ""}${profile.days.map(day => `周${week[day]}`).join("、")}送货` : undefined;
   const cutoff = profile.cutoff;
   const overrides = Object.values(profile.byDay ?? {}).some(Boolean);
-  const deadline = cutoff && !overrides ? (cutoff.mode === "weekday" ? `周${week[cutoff.weekday]} ${cutoff.time} 截单` :
+  const deadline = cutoff && !overrides ? (cutoff.mode === "day_before_end" ? "送货前一天结束前下单" : cutoff.mode === "weekday" ? `周${week[cutoff.weekday]} ${cutoff.time} 截单` :
     `${cutoff.daysBefore === "0" ? "送货当天" : `送货前 ${cutoff.daysBefore} 天`} ${cutoff.time} 截单`) :
     overrides ? "截单时间随送货日而定" : undefined;
   return [delivery, deadline,
@@ -35,6 +35,7 @@ function validate(profile: SupplierProfile) {
   if (profile.lead && (!shortDay(profile.lead) || !profile.dayType)) return "Enter a lead time from 0 to 99 and choose the day type.";
   for (const rule of [profile.cutoff, ...Object.values(profile.byDay ?? {})]) {
     if (!rule) continue;
+    if (rule.mode === "day_before_end") continue;
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(rule.time) || (rule.mode === "relative" && !shortDay(rule.daysBefore))) {
       return "Complete each cutoff with a time and a valid offset or weekday.";
     }
@@ -47,7 +48,7 @@ function validate(profile: SupplierProfile) {
     profile.minQuantityScope === "group" && !profile.minProductIds?.length)) return "Select the product or group subject to the minimum quantity.";
 }
 
-export function SupplierRules({ saved, products, busy, onSave, shared }: { saved?: SupplierProfile; products: Product[]; busy: boolean; onSave: (profile: SupplierProfile) => Promise<boolean>; shared?: boolean }) {
+export function SupplierRules({ supplier, saved, products, busy, onSave, shared }: { supplier: string; saved?: SupplierProfile; products: Product[]; busy: boolean; onSave: (profile: SupplierProfile) => Promise<boolean>; shared?: boolean }) {
   const [profile, setProfile] = useState<SupplierProfile>(saved ?? { url: "", note: "" });
   const [error, setError] = useState("");
   const [editing, setEditing] = useState(false);
@@ -73,19 +74,17 @@ export function SupplierRules({ saved, products, busy, onSave, shared }: { saved
             {saved.minQuantity && saved.minUnit && <p>最低数量：{saved.minQuantity} {saved.minUnit} · {saved.minQuantityScope === "product" ? "指定商品" : saved.minQuantityScope === "group" ? "指定商品组" : "整单"}</p>}
             {saved.freight && <p>记录的运费：{saved.amountCurrency || "AUD"} {saved.freight}</p>}
             {saved.amountBasis && <p>金额门槛：{saved.amountBasis === "gross" ? "含 GST" : "未含 GST"}</p>}
-            {!!Object.entries(saved.orderEmail ?? {}).filter(([, value]) => value).length && <details><summary>订购邮件模板</summary>
-              {emailTemplateFields.map(([field, label]) => saved.orderEmail?.[field] && <p key={field}><strong>{label}：</strong> {saved.orderEmail[field]}</p>)}
-            </details>}
           </> : <p>尚未记录供应商规则。</p>}
           <button type="button" disabled={busy} aria-expanded={editing} onClick={() => {
             if (!editing) setProfile(saved ?? { url: "", note: "" });
             setError("");
             setEditing(!editing);
           }}>{editing ? "关闭编辑" : "编辑供应商"}</button>
+          <SupplierEmailTemplate supplier={supplier} saved={saved} busy={busy} onSave={orderEmail => onSave({ url: "", note: "", ...saved, orderEmail })} />
         </div>
         {editing && <form className={styles.supplierForm} onSubmit={event => {
         event.preventDefault();
-        const candidate = { ...profile, url: profile.url.trim(), email: profile.email?.trim(), minUnit: profile.minUnit?.trim(),
+        const candidate = { ...profile, orderEmail: saved?.orderEmail, url: profile.url.trim(), email: profile.email?.trim(), minUnit: profile.minUnit?.trim(),
           amountCurrency: profile.amountCurrency?.trim().toUpperCase() || "AUD" };
         const issue = validate(candidate);
         if (issue) setError(issue);
@@ -141,16 +140,6 @@ export function SupplierRules({ saved, products, busy, onSave, shared }: { saved
             <label>Additional supplier notes<textarea value={profile.note} onChange={e => set({ note: e.target.value })} /></label>
           </div>
           <p>Threshold amounts use merchandise only, before freight and discounts. Free-freight thresholds do not block ordering.</p>
-          <details><summary>订购邮件模板</summary>
-            <p>English by default. Optional placeholders: {"{supplier}, {reference}, {deliveryDate}, {shop}"}. The current draft’s delivery details and items are appended automatically.</p>
-            <div className={styles.grid}>{emailTemplateFields.map(([field, label]) => {
-              const change = (value: string) => set({ orderEmail: { ...profile.orderEmail, [field]: value } });
-              return <label key={field}>{label}{["body", "address", "signature", "instructions"].includes(field)
-                ? <textarea aria-label={label} rows={3} maxLength={2000} value={profile.orderEmail?.[field] ?? ""} onChange={e => change(e.target.value)} />
-                : <input maxLength={300} type={field === "recipient" ? "email" : "text"} value={profile.orderEmail?.[field] ?? ""} onChange={e => change(e.target.value)} />}
-            </label>;
-            })}</div>
-          </details>
           {error && <p role="alert" className={styles.error}>{error}</p>}
           <button className={styles.primary} type="submit">保存供应商</button>
         </fieldset>
@@ -167,12 +156,16 @@ function CutoffFields({ label, rule, onChange }: { label: string; rule?: Cutoff;
       <label>Rule<select aria-label={`${label} rule`} value={rule?.mode ?? ""} onChange={e => onChange(e.target.value
         ? { ...emptyCutoff, ...rule, mode: e.target.value as Cutoff["mode"] } : undefined)}>
         <option value="">Unconfirmed / use default</option><option value="relative">Days before delivery</option><option value="weekday">Previous named weekday</option>
+        <option value="day_before_end">送货前一天结束前下单</option>
       </select></label>
       {rule?.mode === "relative" && <label>Calendar days before<input aria-label={`${label} days before`} inputMode="numeric" value={rule.daysBefore} onChange={e => onChange({ ...rule, daysBefore: e.target.value })} /></label>}
       {rule?.mode === "weekday" && <label>Cutoff weekday<select aria-label={`${label} weekday`} value={rule.weekday} onChange={e => onChange({ ...rule, weekday: Number(e.target.value) })}>
         {DAYS.map((day, index) => <option value={index} key={day}>{day}</option>)}
       </select></label>}
-      {rule && <label>Cutoff time<input aria-label={`${label} time`} type="time" value={rule.time} onChange={e => onChange({ ...rule, time: e.target.value })} /></label>}
+      {rule && rule.mode !== "day_before_end" && <label>Cutoff time<input aria-label={`${label} time`} type="time" value={rule.time} onChange={e => onChange({ ...rule, time: e.target.value })} /></label>}
+      {rule?.mode === "day_before_end" && <p>送货前一天全天可以下单。墨尔本时间送货日 00:00 起，不再接受该送货日的订单。</p>}
+      {rule?.mode === "relative" && rule.daysBefore === "1" && rule.time === "00:00" &&
+        <p>此设置在送货前一天一开始就截单。如果前一天全天都能下单，请选「送货前一天结束前下单」。</p>}
     </div>
   </fieldset>;
 }
