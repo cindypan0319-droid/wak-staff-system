@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
-import { CoverageSummary, CreateRosterShift, RosterDateNav, StaffingOverride, useStaffingTargets } from "../../components/RosterControls";
+import Head from "next/head";
+import { CoverageSummary, CreateRosterShift, RosterDateNav, ShiftPresets } from "../../components/RosterControls";
+import RosterStaffingEditor, { staffingRequest } from "../../components/RosterStaffingEditor";
+import { staffingForDate, type StaffingChange } from "../../lib/rosterStaffing";
+import { availabilityTimes, isAllDayWindow, isLegacyLeave, unavailableLabel } from "../../lib/rosterAvailability";
+import { saveRosterShift } from "../../lib/saveRosterShift";
+import { loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
 import styles from "../../components/RosterControls.module.css";
-import { checkRosterOverlap, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterShiftTimes,
+import { effectiveRosterIntervals, isRosterDate, shiftsPresets, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterShiftTimes,
   rosterWeekday, rosterWeekdayLabel, rosterWeekStart, shiftRosterDate, staffingCoverage } from "../../lib/rosterCalendar";
 import { readRosterRows, type RosterRow } from "../../lib/rosterRows";
-import { rosterRateColumn } from "../../lib/rosterCreateRate";
+
 
 type Profile = {
   id: string;
@@ -188,7 +194,7 @@ function hhmmss_to_hhmm(t: string) {
 }
 
 function fmtHeaderDate(d: Date) {
-  return d.toLocaleDateString([], { day: "2-digit", month: "short" });
+  return d.toLocaleDateString("en-AU", { day: "2-digit", month: "short" });
 }
 
 function pad2(n: number) {
@@ -363,7 +369,7 @@ function statCard(label: string, value: string, color?: string, extra?: React.Re
 
 function fmtMoney(n: number | null | undefined) {
   const value = Number(n ?? 0);
-  return `$${value.toLocaleString(undefined, {
+  return `$${value.toLocaleString("en-AU", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
@@ -608,14 +614,41 @@ export default function RosterWeek() {
   const [storeId] = useState("MOOROOLBARK");
   const [selectedDate, setSelectedDate] = useState(() => melbourneDate());
   const weekStart = rosterWeekStart(selectedDate);
-  const [desktopDay, setDesktopDay] = useState(false);
+  const [view, setView] = useState<"auto" | "day" | "week">("auto");
+  const [mobile, setMobile] = useState(false);
+  const dayView = view === "day" || (view === "auto" && mobile);
+  useEffect(() => {
+    const viewport = window.matchMedia("(max-width: 760px)");
+    const update = () => setMobile(viewport.matches);
+    update();
+    viewport.addEventListener("change", update);
+    const date = new URLSearchParams(window.location.search).get("date");
+    if (isRosterDate(date)) setSelectedDate(date);
+    return () => viewport.removeEventListener("change", update);
+  }, []);
   const [createAt, setCreateAt] = useState<{ date: string; staffId?: string } | null>(null);
   const [coverAt, setCoverAt] = useState<RosterRow | null>(null);
   const [access, setAccess] = useState<"checking" | "allowed" | "denied">("checking");
   const [coverage, setCoverage] = useState<{ week: string; rows: RosterRow[] | null }>();
   const coverageRows = coverage?.week === weekStart ? coverage.rows : undefined;
   const rosterRequest = useRef(0);
-  const staffing = useStaffingTargets(storeId);
+  const [staffingRows, setStaffingRows] = useState<StaffingChange[]>();
+  const [staffingError, setStaffingError] = useState("");
+  const [manualPayroll, setManualPayroll] = useState<{ week: string; rows: ManualWork[] | null }>();
+  const staffingTarget = (date: string) => staffingRows ? staffingForDate(staffingRows, date).target : { day: null, night: null };
+  async function reloadStaffing() {
+    setStaffingError("");
+    try { setStaffingRows(await staffingRequest()); }
+    catch (err) { setStaffingError(err instanceof Error ? err.message : "Unable to load staffing requirements."); }
+  }
+  useEffect(() => { if (access === "allowed") void reloadStaffing(); }, [access]);
+  useEffect(() => {
+    if (access !== "allowed") return;
+    let live = true;
+    void loadManualWork(supabase, storeId, weekStart, shiftRosterDate(weekStart, 6))
+      .catch(() => null).then(rows => { if (live) setManualPayroll({ week: weekStart, rows }); });
+    return () => { live = false; };
+  }, [access, storeId, weekStart]);
   const [staffingDirty, setStaffingDirty] = useState(false);
   const [staffingRevision, setStaffingRevision] = useState(0);
   const leaving = useRef(false);
@@ -678,6 +711,13 @@ export default function RosterWeek() {
   const [drawerDayIdx, setDrawerDayIdx] = useState<number>(0);
   const [drawerShiftId, setDrawerShiftId] = useState<number | null>(null);
   const [drawerEditDate, setDrawerEditDate] = useState("");
+  const [drawerOriginal, setDrawerOriginal] = useState<Pick<ShiftCostRow, "staff_id" | "shift_start" | "shift_end">>();
+  const [drawerCustom, setDrawerCustom] = useState(false);
+  const [unDraft, setUnDraft] = useState({
+    kind: "oneoff" as "oneoff" | "recurring", mode: "all" as "all" | "specific",
+    start: "10:30", end: "17:00", note: "", date: "",
+  });
+  const [unEditing, setUnEditing] = useState<UnavailOccurrence>();
 
   const [drawerStartTime, setDrawerStartTime] = useState<string>("17:00");
   const [drawerEndTime, setDrawerEndTime] = useState<string>("21:00");
@@ -716,21 +756,6 @@ export default function RosterWeek() {
     }
 
     return true;
-  }
-
-  async function getHourlyRateForShift(staffId: string, date: string): Promise<number> {
-    const { data, error } = await supabase
-      .from("staff_pay_rates")
-      .select("weekday_rate, saturday_rate, sunday_rate, holiday_rate")
-      .eq("staff_id", staffId)
-      .eq("store_id", storeId)
-      .single();
-
-    if (error || !data) {
-      throw new Error("Could not find pay rate for this staff member.");
-    }
-
-    return Number(data[rosterRateColumn(date, "roster")] ?? 0);
   }
 
   async function loadProfiles() {
@@ -822,7 +847,7 @@ export default function RosterWeek() {
     setCoverage({ week: weekStart, rows: rosterRows });
 
     if (r.error || !rosterRows) {
-      setMsg("暂时无法读取完整周排班，请刷新重试。");
+      setMsg("Unable to load the full weekly roster. Please refresh.");
       setRows([]);
       return;
     }
@@ -899,12 +924,10 @@ export default function RosterWeek() {
   }
 
   async function loadOneOffUnavailability() {
+    const bounds = rosterBounds(weekStart, shiftRosterDate(weekStart, 6));
     const r = await supabase
-      .from("staff_unavailability")
-      .select("id, staff_id, store_id, start_at, end_at, reason")
-      .eq("store_id", storeId)
-      .lt("start_at", range.end.toISOString())
-      .gt("end_at", range.start.toISOString())
+      .from("staff_unavailability").select("id, staff_id, store_id, start_at, end_at, reason")
+      .eq("store_id", storeId).lt("start_at", bounds.endISO).gt("end_at", bounds.startISO)
       .order("start_at", { ascending: true });
 
     if (r.error) {
@@ -934,8 +957,7 @@ export default function RosterWeek() {
     const r = await supabase
       .from("staff_unavailability_recurring_overrides")
       .select("id, rule_id, week_start, store_id")
-      .eq("store_id", storeId)
-      .eq("week_start", weekStart);
+      .eq("store_id", storeId).in("week_start", [weekStart, shiftRosterDate(weekStart, -7)]);
 
     if (r.error) {
       setMsg("❌ Cannot load weekly overrides: " + r.error.message);
@@ -1223,6 +1245,7 @@ export default function RosterWeek() {
   }
 
   async function unpublishWeek() {
+    if (!confirm("Unpublish this week? Staff will no longer see this roster.")) return;
     setMsg("");
     setPubLoading(true);
 
@@ -1272,7 +1295,8 @@ export default function RosterWeek() {
 
   const activeProfiles = useMemo(() => profiles.filter((profile) => profile.is_active === true), [profiles]);
 
-  const skippedRuleIds = useMemo(() => new Set<number>(recOverrides.map((x) => x.rule_id)), [recOverrides]);
+  const skippedRuleIds = useMemo(() => new Set<number>(recOverrides.filter(row => row.week_start === weekStart)
+    .map(row => row.rule_id)), [recOverrides, weekStart]);
 
   const staffIds = useMemo(() => {
     const set = new Set<string>();
@@ -1299,51 +1323,23 @@ export default function RosterWeek() {
     return g;
   }, [rows, staffIds]);
 
-  function cellDayIdxToJsDow(dayIdx: number) {
-    return [4, 5, 6, 0, 1, 2, 3][dayIdx];
-  }
-
   const recurringOccurrences = useMemo(() => {
     const occ: UnavailOccurrence[] = [];
-
     for (const rule of recRules) {
-      const isSkipped = skippedRuleIds.has(rule.id);
-
-      for (let dayIdx = 0; dayIdx < 7; dayIdx++) {
-        const jsDow = cellDayIdxToJsDow(dayIdx);
-        if (rule.day_of_week !== jsDow) continue;
-
-        const dayDate = new Date(range.start);
-        dayDate.setDate(dayDate.getDate() + dayIdx);
-        dayDate.setHours(0, 0, 0, 0);
-
-        const [sh, sm] = hhmmss_to_hhmm(rule.start_time).split(":").map(Number);
-        const [eh, em] = hhmmss_to_hhmm(rule.end_time).split(":").map(Number);
-
-        const start = new Date(dayDate);
-        start.setHours(sh, sm, 0, 0);
-
-        const end = new Date(dayDate);
-        end.setHours(eh, em, 0, 0);
-
-        if (end.getTime() <= start.getTime()) end.setDate(end.getDate() + 1);
-
+      for (let offset = -1; offset < 7; offset++) {
+        const date = shiftRosterDate(weekStart, offset);
+        if (rule.day_of_week !== rosterWeekday(date)) continue;
+        const times = availabilityTimes(date, "specific", hhmmss_to_hhmm(rule.start_time), hhmmss_to_hhmm(rule.end_time));
+        if (!times) continue;
         occ.push({
-          kind: "recurring",
-          id: rule.id,
-          staff_id: rule.staff_id,
-          store_id: rule.store_id,
-          start_at: start.toISOString(),
-          end_at: end.toISOString(),
-          reason: rule.reason ?? null,
-          rule,
-          isSkippedThisWeek: isSkipped,
+          kind: "recurring", id: rule.id, staff_id: rule.staff_id, store_id: rule.store_id,
+          start_at: times.startISO, end_at: times.endISO, reason: rule.reason, rule,
+          isSkippedThisWeek: recOverrides.some(row => row.rule_id === rule.id && row.week_start === rosterWeekStart(date)),
         });
       }
     }
-
     return occ;
-  }, [recRules, range.start, skippedRuleIds]);
+  }, [recRules, weekStart, recOverrides]);
 
   const allEvents = useMemo(() => {
     const one = oneOff.map((u) => ({
@@ -1364,14 +1360,9 @@ export default function RosterWeek() {
 
     allEvents.forEach((u) => {
       for (let dayIdx = 0; dayIdx < 7; dayIdx++) {
-        const dayStart = new Date(range.start);
-        dayStart.setDate(dayStart.getDate() + dayIdx);
-        dayStart.setHours(0, 0, 0, 0);
-
-        const dayEnd = new Date(dayStart);
-        dayEnd.setDate(dayEnd.getDate() + 1);
-
-        if (overlaps(u.start_at, u.end_at, dayStart.toISOString(), dayEnd.toISOString())) {
+        const date = shiftRosterDate(weekStart, dayIdx);
+        const bounds = rosterBounds(date, date);
+        if (overlaps(u.start_at, u.end_at, bounds.startISO, bounds.endISO)) {
           g[u.staff_id] ??= Array.from({ length: 7 }, () => []);
           g[u.staff_id][dayIdx].push(u);
         }
@@ -1379,7 +1370,7 @@ export default function RosterWeek() {
     });
 
     return g;
-  }, [allEvents, staffIds, range.start]);
+  }, [allEvents, staffIds, weekStart]);
 
   function getRateForDate(staffId: string, dateISO: string) {
     const rateRow = payRateByStaff[staffId];
@@ -1622,18 +1613,25 @@ export default function RosterWeek() {
 
   const dailyActualPayrollTotals = useMemo(() => {
     const totals = Array.from({ length: 7 }, () => ({ hours: 0, pay: 0 }));
+    const added = manualPay(manualPayroll?.week === weekStart ? manualPayroll.rows ?? [] : [], clocks);
 
     for (const r of actualPayrollRows) {
+      if (r.source === "ROSTER" && added.some(({ row }) => manualReplacesRoster(row, { ...r.shift, id: r.shift.shift_id }))) continue;
       const idx = dayIndexFromISO(r.shift.shift_start);
       totals[idx].hours += Number(r.payrollHours ?? 0);
       totals[idx].pay += Number(r.pay ?? 0);
+    }
+    for (const { row, hours, pay } of added) {
+      const idx = dayIndexFromISO(row.actual_start_at);
+      totals[idx].hours += hours;
+      totals[idx].pay += pay;
     }
 
     return totals.map((x) => ({
       hours: round2(x.hours),
       pay: round2(x.pay),
     }));
-  }, [actualPayrollRows]);
+  }, [actualPayrollRows, manualPayroll, weekStart, clocks]);
 
   const weekActualPayrollHours = useMemo(() => {
     return round2(dailyActualPayrollTotals.reduce((sum, d) => sum + d.hours, 0));
@@ -1691,7 +1689,7 @@ export default function RosterWeek() {
   }
   function discardDrawer() {
     if (drawerLock.current) return false;
-    if (drawerDirty && !window.confirm("有未保存的修改。继续将放弃这些修改。取消可返回保存。")) return false;
+    if (drawerDirty && !window.confirm("Discard your unsaved roster changes?")) return false;
     closeDrawer();
     return true;
   }
@@ -1704,7 +1702,7 @@ export default function RosterWeek() {
   }
   function discardStaffing() {
     if (!staffingDirty) return true;
-    if (!window.confirm("当日人数需求尚未保存。要放弃修改吗？")) return false;
+    if (!window.confirm("Discard unsaved staffing requirements?")) return false;
     setStaffingDirty(false);
     setStaffingRevision(value => value + 1);
     return true;
@@ -1726,6 +1724,7 @@ export default function RosterWeek() {
     setDrawerStaffId(staffId);
     setDrawerReassignStaffId(staffId);
     setDrawerDayIdx(dayIdx);
+    resetAvailability(shiftRosterDate(weekStart, dayIdx));
 
     setDrawerTab("shift");
     setDrawerMode("add");
@@ -1746,6 +1745,8 @@ export default function RosterWeek() {
     const dayIdx = dayIndexFromISO(r.shift_start);
 
     setDrawerEditDate(melbourneDate(Date.parse(r.shift_start)));
+    setDrawerOriginal(r);
+    setDrawerCustom(!shiftsPresets.some(p => p.start === fmtTime(r.shift_start) && p.end === fmtTime(r.shift_end)));
     setDrawerStaffId(r.staff_id);
     setDrawerReassignStaffId(r.staff_id);
     setDrawerDayIdx(dayIdx);
@@ -1770,6 +1771,7 @@ export default function RosterWeek() {
     setDrawerReassignStaffId(staffId);
     setDrawerDayIdx(dayIdx);
 
+    resetAvailability(shiftRosterDate(weekStart, dayIdx));
     setDrawerTab("unavail");
     setDrawerMode("add");
     setDrawerShiftId(null);
@@ -1847,51 +1849,28 @@ export default function RosterWeek() {
     });
   }
 
-  function warnIfUnavailable(staffId: string, startISO: string, endISO: string) {
-    const hit = findUnavailability(staffId, startISO, endISO);
-    if (hit) {
-      const reason = hit.reason ? ` (${hit.reason})` : "";
-      setMsg(`⚠️ Warning: staff unavailable overlaps this time${reason}. (Still allowed)`);
-    }
+  function availabilityWarning(staffId: string, start: string, end: string) {
+    const hit = findUnavailability(staffId, start, end);
+    return hit ? unavailableLabel(hit.start_at, hit.end_at) : null;
   }
-
   async function saveShiftFromDrawer() {
-    if (!drawerShiftId || !drawerDayDate || drawerLock.current) return;
-    const targetStaffId = drawerReassignStaffId || drawerStaffId;
-    const times = rosterShiftTimes(drawerEditDate, drawerStartTime, drawerEndTime);
-    if (!targetStaffId || !times) { setMsg("请检查员工和班次时间。"); return; }
-    drawerLock.current = true;
-    setDrawerSaving(true);
-    setMsg("");
+    if (!drawerShiftId || !drawerOriginal || drawerLock.current) return;
+    const target = drawerReassignStaffId || drawerStaffId;
+    if (!target || !rosterShiftTimes(drawerEditDate, drawerStartTime, drawerEndTime)) {
+      setMsg("Check the employee and shift times.");
+      return;
+    }
+    drawerLock.current = true; setDrawerSaving(true); setMsg("");
     try {
-      if (targetStaffId !== drawerStaffId && !(await confirmStaffStillActive(targetStaffId))) return;
-      const { startISO, endISO } = times;
-      const sameTimeRows = await readRosterRows(supabase, storeId, startISO, endISO);
-      if (checkRosterOverlap(sameTimeRows, targetStaffId, startISO, endISO, drawerShiftId).overlap) {
-        setMsg("该员工已有重叠班次，请调整时间。");
-        return;
-      }
-      warnIfUnavailable(targetStaffId, startISO, endISO);
-      // Editing times for the same employee does not rewrite the stored break or rate.
-      const reassignment = targetStaffId !== drawerStaffId ?
-        { hourly_rate: await getHourlyRateForShift(targetStaffId, drawerEditDate) } : {};
-      const { error } = await supabase.from("shifts")
-        .update({ staff_id: targetStaffId, shift_start: startISO, shift_end: endISO, ...reassignment })
-        .eq("id", drawerShiftId).eq("store_id", storeId).select("id").maybeSingle().then(result => ({
-          error: result.error ?? (result.data ? null : new Error("班次未更新，请刷新后重试。")),
-        }));
-      if (error) throw error;
-      setMsg(prev => prev.startsWith("⚠️") ? prev + " 班次已保存。" : "班次已保存。");
+      const body = await saveRosterShift({ shiftId: drawerShiftId, expected: {
+        staff_id: drawerOriginal.staff_id, shift_start: drawerOriginal.shift_start, shift_end: drawerOriginal.shift_end,
+      }, staffId: target, date: drawerEditDate, start: drawerStartTime, end: drawerEndTime }, "PATCH");
+      setMsg(body.unchanged ? "No changes were made." : "Shift updated.");
       closeDrawer();
       await loadShiftCosts();
-    } catch {
-      setMsg("未能保存班次，请检查员工和当前排班后重试。");
-    } finally {
-      drawerLock.current = false;
-      setDrawerSaving(false);
-    }
+    } catch (err) { setMsg(err instanceof Error ? err.message : "Unable to update this shift."); }
+    finally { drawerLock.current = false; setDrawerSaving(false); }
   }
-
 
   async function deleteShiftFromDrawer() {
     setMsg("");
@@ -1936,50 +1915,49 @@ export default function RosterWeek() {
     await loadShiftCosts();
   }
 
-  async function saveAddUnavailRecurringFromDrawer() {
-    setMsg("");
-
-    if (!drawerStaffId) {
-      setMsg("❌ Missing staff.");
+  function resetAvailability(date: string) {
+    setUnEditing(undefined);
+    setUnDraft({ kind: "oneoff", mode: "all", start: "10:30", end: "17:00", note: "", date });
+  }
+  function editAvailabilityEvent(event: UnavailOccurrence) {
+    if (drawerDirty && !confirm("Discard unsaved changes and open this unavailable record?")) return;
+    setDrawerDirty(false);
+    setUnEditing(event);
+    setUnDraft({ kind: event.kind, mode: isAllDayWindow(event.start_at, event.end_at) ? "all" : "specific",
+      start: fmtTime(event.start_at), end: fmtTime(event.end_at), note: event.reason ?? "",
+      date: melbourneDate(Date.parse(event.start_at)) });
+  }
+  async function saveAvailability() {
+    if (drawerLock.current) return;
+    const date = unDraft.date || shiftRosterDate(weekStart, drawerDayIdx);
+    const bounds = availabilityTimes(date, unDraft.mode, unDraft.start, unDraft.end);
+    if (!drawerStaffId || !bounds || (unDraft.mode === "specific" && unDraft.start === unDraft.end)) {
+      setMsg("Choose an employee and a valid time range."); return;
+    }
+    if (unDraft.kind === "oneoff" && isLegacyLeave(unDraft.note)) {
+      setMsg("The word “leave” is reserved for the separate Leave tab in these older records. Use a different note for unavailability.");
       return;
     }
-    if (drawerDayIdx < 0 || drawerDayIdx > 6) {
-      setMsg("❌ Missing day.");
-      return;
-    }
-    if (!unStartTime || !unEndTime) {
-      setMsg("❌ Please fill start/end time.");
-      return;
-    }
-
-    if (!(await confirmStaffStillActive(drawerStaffId))) return;
-
-    const jsDow = cellDayIdxToJsDow(drawerDayIdx);
-
-    const ins = await supabase.from("staff_unavailability_recurring").insert(
-      [
-        {
-          staff_id: drawerStaffId,
-          store_id: storeId,
-          day_of_week: jsDow,
-          start_time: `${unStartTime}:00`,
-          end_time: `${unEndTime}:00`,
-          reason: unReason.trim() || null,
-        },
-      ],
-      { returning: "minimal" } as any
-    );
-
-    if (ins.error) {
-      setMsg("❌ Add weekly unavailable failed: " + ins.error.message);
-      return;
-    }
-
-    setMsg("✅ Weekly unavailable added.");
-    setUnReason("");
-    closeDrawer();
-    await loadRecurringRules();
-    await loadRecurringOverrides();
+    drawerLock.current = true; setDrawerSaving(true); setMsg("");
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (!data.session?.access_token) throw new Error("Please sign in again.");
+      const previous = unEditing && (unEditing.kind === "recurring" ? {
+        reason: unEditing.reason, start_time: unEditing.rule?.start_time, end_time: unEditing.rule?.end_time, day_of_week: unEditing.rule?.day_of_week,
+      } : { reason: unEditing.reason, start_at: unEditing.start_at, end_at: unEditing.end_at });
+      const res = await fetch("/api/manager/roster-availability", { method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${data.session.access_token}` },
+        body: JSON.stringify({ ...unDraft, date, staffId: drawerStaffId, id: unEditing?.id, previous }) });
+      const response = await res.json();
+      if (!res.ok) throw new Error(response.error ?? "Unable to save unavailability.");
+      const ids = new Set(effectiveRosterIntervals(coverageRows ?? []).filter(row => row.shift.staff_id === drawerStaffId &&
+        row.start < Date.parse(bounds.endISO) && row.end > Date.parse(bounds.startISO)).map(row => row.shift.id));
+      const affected = ids.size ? ` ${ids.size} existing ${ids.size === 1 ? "shift overlaps" : "shifts overlap"} this time; none were changed.` : "";
+      setMsg("Unavailability saved." + affected + (unDraft.kind === "recurring" ? " Check future weeks for conflicts." : ""));
+      closeDrawer();
+      await Promise.all([loadOneOffUnavailability(), loadRecurringRules(), loadRecurringOverrides()]);
+    } catch (err) { setMsg(err instanceof Error ? err.message : "Unable to save unavailability."); }
+    finally { drawerLock.current = false; setDrawerSaving(false); }
   }
 
   async function deleteOneOffEvent(id: number) {
@@ -2160,8 +2138,9 @@ export default function RosterWeek() {
   }
 
   if (access !== "allowed") return <main className={styles.shell}>
-    <h1>Roster</h1><p role="status">{access === "checking" ? "正在检查权限…" : "只有已启用的 Manager 或 Owner 可以查看排班管理。"}</p>
-    <a href="/staff/home">返回首页</a>
+    <Head><title>Roster | WAK Staff App</title></Head>
+    <h1>Roster</h1><p role="status">{access === "checking" ? "Checking access…" : "Manager or Owner access is required."}</p>
+    <a href="/staff/home">Back Home</a>
   </main>;
   const weekDates = Array.from({ length: 7 }, (_, index) => shiftRosterDate(weekStart, index));
   const dayWindow = rosterBounds(selectedDate, selectedDate);
@@ -2171,7 +2150,8 @@ export default function RosterWeek() {
     .sort((a, b) => Date.parse(a.shift_start) - Date.parse(b.shift_start) || a.id - b.id);
   const busy = copyLoading || ratesLoading || pubLoading;
   return (
-    <div className={`${styles.shell} ${desktopDay ? styles.desktopDay : ""}`}>
+    <div className={`${styles.shell} ${styles.rosterPage} ${dayView ? styles.desktopDay : styles.mobileWeekView}`}>
+      <Head><title>Roster | WAK Staff App</title></Head>
       {drawerOpen && (
         <div
           onClick={discardDrawer}
@@ -2189,7 +2169,7 @@ export default function RosterWeek() {
         hidden={!drawerOpen}
         role="dialog"
         aria-modal={drawerOpen || undefined}
-        aria-label="班次及可用时间"
+        aria-label="Manage Roster"
         onChangeCapture={() => setDrawerDirty(true)}
         style={{
           position: "fixed",
@@ -2208,9 +2188,9 @@ export default function RosterWeek() {
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-          <div style={{ fontWeight: 900, color: TEXT }}>{drawerMode === "edit" ? "编辑班次" : "管理排班"} · {dayLabels[drawerDayIdx]}</div>
+          <div style={{ fontWeight: 900, color: TEXT }}>{drawerMode === "edit" ? "Edit Shift" : "Manage Roster"} · {dayLabels[drawerDayIdx]}</div>
           <button
-            aria-label="关闭编辑"
+            aria-label="Close Editor"
             disabled={drawerSaving}
             onClick={discardDrawer}
             style={{
@@ -2243,7 +2223,7 @@ export default function RosterWeek() {
             ) : null}
           </div>
           <div>
-            <b>日期：</b> {drawerMode === "edit" ? rosterDateLabel(drawerEditDate) : drawerDayDate ? fmtHeaderDate(drawerDayDate) : "—"}
+            <b>Date:</b> {drawerMode === "edit" ? rosterDateLabel(drawerEditDate) : rosterDateLabel(shiftRosterDate(weekStart, drawerDayIdx))}
           </div>
           {drawerDayDate && holidayMap[toISODate(drawerDayDate)] ? (
             <div style={{ marginTop: 6, color: HOLIDAY_TEXT, fontWeight: 800 }}>
@@ -2317,19 +2297,19 @@ export default function RosterWeek() {
         {drawerTab === "shift" && drawerMode === "add" ? (
           <button type="button" className={styles.primary} onClick={() => {
             if (drawerDayDate && discardDrawer()) setCreateAt({ date: toISODate(drawerDayDate), staffId: drawerStaffId });
-          }}>＋ 添加班次</button>
+          }}>Add Shift</button>
         ) : null}
         {drawerTab === "shift" && drawerMode === "edit" ? (
           <div>
             <div style={{ fontSize: 12, color: MUTED, marginBottom: 8 }}>
-              班次时间
+              Shift time
             </div>
 
             {drawerMode === "edit" ? (
               <div style={{ marginBottom: 10 }}>
-                <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>员工</div>
+                <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>Employee</div>
                 <select
-                  aria-label="编辑班次员工"
+                  aria-label="Assigned Employee"
                   value={drawerReassignStaffId}
                   onChange={(e) => setDrawerReassignStaffId(e.target.value)}
                   style={inputStyle("100%")}
@@ -2346,182 +2326,107 @@ export default function RosterWeek() {
               </div>
             ) : null}
 
-            <div style={{ marginBottom: 10 }}>
-              <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>开始时间（24 小时制）</div>
-              <input
-                aria-label="编辑开始时间"
-                type="time"
-                value={drawerStartTime}
-                onChange={(e) => setDrawerStartTime(e.target.value)}
-                style={inputStyle("100%")}
-              />
-            </div>
-
-            <div style={{ marginBottom: 12 }}>
-              <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>结束时间（24 小时制）</div>
-              <input
-                aria-label="编辑结束时间"
-                type="time"
-                value={drawerEndTime}
-                onChange={(e) => setDrawerEndTime(e.target.value)}
-                style={inputStyle("100%")}
-              />
-              <div style={{ fontSize: 12, color: MUTED, marginTop: 6 }}>
-                结束时间早于开始时间时，按次日结束。
-              </div>
-            </div>
-
+            <ShiftPresets disabled={drawerSaving}
+              selected={drawerCustom ? "custom" : shiftsPresets.find(preset => preset.start === drawerStartTime && preset.end === drawerEndTime)?.label ?? "custom"}
+              onSelect={label => {
+                setDrawerDirty(true);
+                const preset = shiftsPresets.find(item => item.label === label);
+                setDrawerCustom(!preset);
+                if (preset) { setDrawerStartTime(preset.start); setDrawerEndTime(preset.end); }
+              }} />
+            {drawerCustom && <div className={styles.controls} style={{ margin: "10px 0" }}>
+              <label>Start time <input type="time" aria-label="Shift Start" value={drawerStartTime}
+                disabled={drawerSaving} onChange={event => setDrawerStartTime(event.target.value)} /></label>
+              <label>End time <input type="time" aria-label="Shift End" value={drawerEndTime}
+                disabled={drawerSaving} onChange={event => setDrawerEndTime(event.target.value)} /></label>
+            </div>}
+            <p className={styles.dateLabel}>{drawerStartTime}–{drawerEndTime}{drawerEndTime < drawerStartTime ? " (next day)" : ""}</p>
+            {(() => {
+              const times = rosterShiftTimes(drawerEditDate, drawerStartTime, drawerEndTime);
+              const warning = times ? availabilityWarning(drawerReassignStaffId || drawerStaffId, times.startISO, times.endISO) : null;
+              return warning ? <p role="status">{warning}. Saving requires confirmation.</p> : null;
+            })()}
             <div style={{ display: "flex", gap: 8 }}>
               <div style={{ flex: 1 }}>
-                {actionButton(drawerSaving ? "保存中…" : "保存修改", saveShiftFromDrawer, {
+                {actionButton(drawerSaving ? "Saving…" : "Save Shift", saveShiftFromDrawer, {
                   primary: true,
                   disabled: drawerSaving,
                 })}
               </div>
-              <details><summary>更多操作</summary>
-                {actionButton("删除班次", () => {
-                  if (window.confirm("确认删除此班次？")) void deleteShiftFromDrawer();
+              <details><summary>More Actions</summary>
+                {coverageRows?.find(row => row.id === drawerShiftId && !row.parent_shift_id &&
+                  ["SCHEDULED", "COVERED"].includes(row.shift_status ?? "SCHEDULED")) && actionButton("Arrange Cover", () => {
+                    const row = coverageRows?.find(row => row.id === drawerShiftId);
+                    if (row && discardDrawer()) setCoverAt(row);
+                  })}
+                {actionButton("Delete Shift", () => {
+                  if (window.confirm("Delete this roster shift?")) void deleteShiftFromDrawer();
                 }, { danger: true, disabled: drawerSaving })}
               </details>
             </div>
           </div>
         ) : null}
 
-        {drawerTab === "unavail" ? (
-          <div>
-            <div
-              style={{
-                marginBottom: 14,
-                padding: 12,
-                border: `1px solid ${BORDER}`,
-                borderRadius: 12,
-                background: "#FAFAFA",
-              }}
-            >
-              <div style={{ fontWeight: 900, marginBottom: 6, color: TEXT }}>This day — Unavailable</div>
-
-              {drawerOneOffUnavailInCell.length > 0 ? (
-                <div style={{ fontSize: 12, color: MUTED, marginBottom: 10 }}>
-                  <b>One-off</b>
-                  {drawerOneOffUnavailInCell.slice(0, 6).map((u) => (
-                    <div
-                      key={`oneoff-${u.id}`}
-                      style={{
-                        marginTop: 8,
-                        padding: 10,
-                        border: `1px solid ${UNAV_BORDER}`,
-                        borderRadius: 10,
-                        background: UNAV_BG,
-                      }}
-                    >
-                      <div style={{ fontWeight: 800, color: UNAV_TEXT }}>
-                        {fmtTime(u.start_at)}–{fmtTime(u.end_at)}
-                      </div>
-                      <div style={{ color: MUTED, marginTop: 4 }}>
-                        {u.reason ? u.reason : "No reason"} (one-off)
-                      </div>
-                      <div style={{ marginTop: 8 }}>
-                        {actionButton("Delete one-off", () => deleteOneOffEvent(u.id), {
-                          danger: true,
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ fontSize: 12, color: "#999", marginBottom: 10 }}>No one-off unavailable shown here.</div>
-              )}
-
-              {drawerRecRulesInCell.length > 0 ? (
-                <div style={{ fontSize: 12, color: MUTED }}>
-                  <b>Weekly rules</b>
-                  {drawerRecRulesInCell.map((u) => {
-                    const skipped = !!u.isSkippedThisWeek;
-                    return (
-                      <div
-                        key={`rule-${u.id}`}
-                        style={{
-                          marginTop: 8,
-                          padding: 10,
-                          border: `1px solid ${UNAV_BORDER}`,
-                          borderRadius: 10,
-                          background: UNAV_BG,
-                        }}
-                      >
-                        <div style={{ fontWeight: 900, color: skipped ? "#999" : UNAV_TEXT }}>
-                          {fmtTime(u.start_at)}–{fmtTime(u.end_at)}{" "}
-                          <span style={{ fontWeight: 700, fontSize: 12 }}>
-                            {skipped ? "(skipped this week)" : ""}
-                          </span>
-                        </div>
-
-                        <div style={{ marginTop: 4, color: MUTED }}>{u.reason || "No reason"}</div>
-
-                        <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
-                          {!skipped
-                            ? actionButton("Skip this week", () => skipRecurringRuleThisWeek(u.id))
-                            : actionButton("Restore this week", () => unskipRecurringRuleThisWeek(u.id), {
-                                primary: true,
-                              })}
-
-                          {actionButton("Delete rule", () => deleteRecurringRule(u.id), { danger: true })}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div style={{ fontSize: 12, color: "#999", marginBottom: 10 }}>No weekly rule for this day.</div>
-              )}
+        {drawerTab === "unavail" && <section>
+          <h3>{unEditing ? "Edit Unavailability" : "Add Unavailability"}</h3>
+          {!unEditing ? <label>Employee <select value={drawerStaffId} aria-label="Availability Employee"
+            disabled={drawerSaving} onChange={event => setDrawerStaffId(event.target.value)} style={inputStyle("100%")}>
+            <option value="">Select employee</option>
+            {activeProfiles.map(person => <option key={person.id} value={person.id}>{staffName(person.id)}</option>)}
+            {drawerStaffId && !drawerStaffActive && <option value={drawerStaffId}>{staffName(drawerStaffId)} (inactive)</option>}
+          </select></label> : <p>{staffName(drawerStaffId)}</p>}
+          {unEditing && unDraft.date !== shiftRosterDate(weekStart, drawerDayIdx) &&
+            <p className={styles.dateLabel}>Period starts {rosterDateLabel(unDraft.date)}</p>}
+          <fieldset disabled={drawerSaving}>
+            <legend>Unavailable period</legend>
+            <label><input type="radio" name="unavailable-mode" checked={unDraft.mode === "all"}
+              onChange={() => setUnDraft(value => ({ ...value, mode: "all" }))} /> All day</label>{" "}
+            <label><input type="radio" name="unavailable-mode" checked={unDraft.mode === "specific"}
+              onChange={() => setUnDraft(value => ({ ...value, mode: "specific" }))} /> Specific times</label>
+            {unDraft.mode === "specific" && <>
+              <div className={styles.controls}>
+                <label>From <input aria-label="Unavailable From" type="time" value={unDraft.start}
+                  onChange={event => setUnDraft(value => ({ ...value, start: event.target.value }))} /></label>
+                <label>Until <input aria-label="Unavailable Until" type="time" value={unDraft.end}
+                  onChange={event => setUnDraft(value => ({ ...value, end: event.target.value }))} /></label>
+              </div>
+              <p>Other hours remain available. An earlier end time means the next day.</p>
+            </>}
+          </fieldset>
+          <p><label>Repeats <select style={inputStyle("100%")} value={unDraft.kind} disabled={!!unEditing || drawerSaving}
+            onChange={event => setUnDraft(value => ({ ...value, kind: event.target.value === "recurring" ? "recurring" : "oneoff" }))}>
+            <option value="oneoff">This date only</option><option value="recurring">Every week</option>
+          </select></label></p>
+          <p><label>Optional note <input value={unDraft.note} maxLength={500} disabled={drawerSaving} style={inputStyle("100%")}
+            onChange={event => setUnDraft(value => ({ ...value, note: event.target.value }))} /></label></p>
+          {actionButton(drawerSaving ? "Saving…" : "Save Unavailability", saveAvailability, {
+            primary: true, disabled: !drawerStaffId || drawerSaving || (!drawerStaffActive && !unEditing),
+          })}
+          {unEditing && actionButton("New Unavailability", () => {
+            if (!drawerDirty || confirm("Discard unsaved changes and add a new unavailable record?")) {
+              resetAvailability(shiftRosterDate(weekStart, drawerDayIdx)); setDrawerDirty(false);
+            }
+          }, { disabled: drawerSaving })}
+          <h3>Existing Unavailability</h3>
+          {[...drawerOneOffUnavailInCell, ...drawerRecRulesInCell].map(event => <article className={styles.workCard} key={event.kind + event.id}>
+            <strong>{unavailableLabel(event.start_at, event.end_at)}</strong>
+            <small>{event.kind === "recurring" ? "Weekly" : "One-off"}{event.isSkippedThisWeek ? " · Skipped this week" : ""}</small>
+            {event.reason && <p>{event.reason}</p>}
+            <div className={styles.controls}>
+              <button type="button" disabled={drawerSaving} onClick={() => editAvailabilityEvent(event)}>Edit</button>
+              {event.kind === "recurring" && <button type="button" disabled={drawerSaving} onClick={() => {
+                if (event.isSkippedThisWeek) void unskipRecurringRuleThisWeek(event.id);
+                else void skipRecurringRuleThisWeek(event.id);
+              }}>{event.isSkippedThisWeek ? "Restore This Week" : "Skip This Week"}</button>}
+              <button type="button" disabled={drawerSaving} onClick={() => {
+                if (!confirm("Remove this unavailable record?")) return;
+                if (event.kind === "recurring") void deleteRecurringRule(event.id);
+                else void deleteOneOffEvent(event.id);
+              }}>Remove</button>
             </div>
-
-            <div
-              style={{
-                padding: 12,
-                border: `1px solid ${BORDER}`,
-                borderRadius: 12,
-                background: "#fff",
-              }}
-            >
-              <div style={{ fontWeight: 900, marginBottom: 8, color: TEXT }}>Add Weekly Unavailable</div>
-
-              <div style={{ marginBottom: 8 }}>
-                <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>Start (24h)</div>
-                <input
-                  type="time"
-                  value={unStartTime}
-                  onChange={(e) => setUnStartTime(e.target.value)}
-                  style={inputStyle("100%")}
-                />
-              </div>
-
-              <div style={{ marginBottom: 8 }}>
-                <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>End (24h)</div>
-                <input
-                  type="time"
-                  value={unEndTime}
-                  onChange={(e) => setUnEndTime(e.target.value)}
-                  style={inputStyle("100%")}
-                />
-              </div>
-
-              <div style={{ marginBottom: 10 }}>
-                <div style={{ fontSize: 12, marginBottom: 4, color: MUTED }}>Reason</div>
-                <input
-                  value={unReason}
-                  onChange={(e) => setUnReason(e.target.value)}
-                  placeholder="Optional reason"
-                  style={inputStyle("100%")}
-                />
-              </div>
-
-              {actionButton("Save weekly unavailable", saveAddUnavailRecurringFromDrawer, {
-                primary: true,
-                disabled: !drawerStaffActive,
-              })}
-            </div>
-          </div>
-        ) : null}
+          </article>)}
+          {!drawerUnavailInCell.length && <p>No unavailable periods for this employee and date.</p>}
+        </section>}
 
         {drawerTab === "leave" ? (
           <div>
@@ -2642,67 +2547,64 @@ export default function RosterWeek() {
         ) : null}
       </div>
 
-      {createAt && <CreateRosterShift source="roster" date={createAt.date} initialStaff={createAt.staffId}
+      {createAt && <CreateRosterShift date={createAt.date} initialStaff={createAt.staffId}
         staff={activeProfiles.map(p => ({ id: p.id, name: staffName(p.id) }))}
-        unavailable={(staffId, start, end) => !!findUnavailability(staffId, start, end)}
+        unavailable={availabilityWarning}
         onClose={() => setCreateAt(null)} onSaved={async message => { setMsg(message); await loadShiftCosts(); }} />}
-      {coverAt && <CreateRosterShift source="roster" date={melbourneDate(Date.parse(coverAt.shift_start))}
+      {coverAt && <CreateRosterShift date={melbourneDate(Date.parse(coverAt.shift_start))}
         staff={activeProfiles.filter(p => p.id !== coverAt.staff_id).map(p => ({ id: p.id, name: staffName(p.id) }))}
         cover={{ id: coverAt.id, staffName: staffName(coverAt.staff_id), start: fmtTime(coverAt.shift_start), end: fmtTime(coverAt.shift_end) }}
+        unavailable={availabilityWarning}
         onClose={() => setCoverAt(null)} onSaved={async message => { setMsg(message); await loadShiftCosts(); }} />}
       <div style={{ maxWidth: 1480, margin: "0 auto" }}>
-        <div
-          style={{
-            border: `1px solid ${BORDER}`,
-            borderRadius: 18,
-            background: CARD_BG,
-            padding: 20,
-            marginBottom: 16,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "flex-start",
-              gap: 16,
-              flexWrap: "wrap",
-            }}
-          >
-            <div>
-              <h1 style={{ margin: 0, color: TEXT }}>Roster · 排班</h1>
-              <div style={{ marginTop: 6, color: MUTED }}>
-                Melbourne 时间 · 周四至周三
-              </div>
-            </div>
-
-            <div>{actionButton("← 返回首页", () => {
-              if ((!drawerOpen || discardDrawer()) && discardStaffing()) {
-                leaving.current = true; window.location.href = "/staff/home";
-              }
-            })}</div>
+        <header className={styles.panel}>
+          <div className={styles.dayHead}>
+            <h1 style={{ margin: 0 }}>Roster</h1>
+            <a href="/staff/home" onClick={event => {
+              if ((!drawerOpen || discardDrawer()) && discardStaffing()) leaving.current = true;
+              else event.preventDefault();
+            }}>← Back Home</a>
           </div>
-          <div style={{ marginTop: 12 }}><RosterDateNav date={selectedDate} disabled={busy}
+          <div className={styles.controls} aria-label="Roster View">
+            <button type="button" aria-pressed={dayView} onClick={() => { if (discardStaffing()) setView("day"); }}>Day</button>
+            <button type="button" aria-pressed={!dayView} onClick={() => { if (discardStaffing()) setView("week"); }}>Week</button>
+          </div>
+          <div style={{ margin: "12px 0" }}><RosterDateNav date={dayView ? selectedDate : weekStart}
+            end={dayView ? selectedDate : shiftRosterDate(weekStart, 6)} dayView={dayView} disabled={busy}
             onShift={days => selectRosterDate(shiftRosterDate(selectedDate, days))}
-            onPick={selectRosterDate}
-            onToday={() => selectRosterDate(melbourneDate())} /></div>
-          <div className={styles.desktopToggle} style={{ marginTop: 10 }}>
-            {subtleButton(desktopDay ? "切换到周视图" : "切换到日视图", () => {
-              if (discardStaffing()) setDesktopDay(value => !value);
-            })}
+            onPick={selectRosterDate} onToday={() => selectRosterDate(melbourneDate())} /></div>
+          <div className={styles.controls}>
+            <button type="button" className={styles.primary} disabled={busy} onClick={() => setCreateAt({ date: selectedDate })}>Add Shift</button>
+            {badge(isPublished ? "PUBLISHED" : "DRAFT", isPublished ? "green" : "yellow")}
+            {!isPublished && actionButton("Publish Week", publishWeek, { disabled: busy })}
           </div>
-        </div>
+          <details style={{ marginTop: 10 }}>
+            <summary>More</summary>
+            <div className={styles.controls} style={{ marginTop: 8 }}>
+              {subtleButton("Copy Previous Week", handleCopyFromPreviousWeek, { disabled: busy })}
+              {subtleButton("Update Rates", async () => {
+                if (confirm("Apply the latest pay rates to all shifts in this week?")) await applyLatestRatesForWeek();
+              }, { disabled: busy })}
+              {subtleButton("Export CSV", exportWeekCSV, { disabled: busy })}
+              {subtleButton("Refresh", () => { if (discardStaffing()) void Promise.all([loadAll(), reloadStaffing()]); }, { disabled: busy })}
+              {isPublished && subtleButton("Unpublish Week", unpublishWeek, { disabled: busy })}
+            </div>
+            {staffingRows && <RosterStaffingEditor key={`${selectedDate}:${staffingRevision}`}
+              changes={staffingRows} activeDate={selectedDate} onSaved={setStaffingRows} onDirty={setStaffingDirty}
+              onRefresh={() => { setStaffingRevision(value => value + 1); setStaffingDirty(false); void reloadStaffing(); }} />}
+            {!staffingRows && <p role="status">Staffing Requirements: {staffingError || "Loading…"}</p>}
+          </details>
+        </header>
 
         {msg && <p className={styles.panel} role="status">{msg}</p>}
-        <section className={styles.dayOnly} aria-label="日排班">
+        <section className={styles.dayOnly} aria-label="Daily Roster">
           <div className={styles.panel}>
-            <div className={styles.weekStrip} aria-label="本周排班概况">
+            <div className={styles.weekStrip} aria-label="Weekly Coverage">
               {weekDates.map(date => {
-                const periods = coverageRows ? staffingCoverage(date, coverageRows, staffing.targets[date]) : [];
-                const short = periods.some(period => period.min < period.needed);
-                const excess = periods.some(period => period.max > period.needed);
-                const status = !coverageRows ? "—" : short && excess ? "缺/超" : short ? "缺人" : excess ? "超员" : "足够";
+                const periods = coverageRows ? staffingCoverage(date, coverageRows, staffingTarget(date)) : [];
+                const short = periods.some(period => period.needed !== null && period.min < period.needed);
+                const excess = periods.some(period => period.needed !== null && period.max > period.needed);
+                const status = !coverageRows || !staffingRows ? "—" : short && excess ? "Mixed" : short ? "Short" : excess ? "Over" : periods.some(period => period.needed === null) ? "Not set" : "Covered";
                 return <button type="button" key={date} aria-pressed={selectedDate === date} disabled={busy}
                   aria-label={`${rosterDateLabel(date)} · ${status}`} onClick={() => selectRosterDate(date)}>
                   <strong>{rosterWeekdayLabel(date)}</strong><small>{Number(date.slice(-2))}</small>
@@ -2712,123 +2614,74 @@ export default function RosterWeek() {
             </div>
           </div>
           <div className={styles.panel}>
-            <div className={styles.dayHead}><h2>{rosterDateLabel(selectedDate)}</h2>
-              <button type="button" className={styles.primary} disabled={busy} onClick={() => setCreateAt({ date: selectedDate })}>＋ 添加班次</button>
-            </div>
-            {coverageRows ? <CoverageSummary date={selectedDate} rows={coverageRows} target={staffing.targets[selectedDate]} />
-              : <p role="status">{coverageRows === null ? "排班暂时无法读取。" : "正在读取排班…"}</p>}
-            <StaffingOverride key={`${selectedDate}:${staffingRevision}`} date={selectedDate} target={staffing.targets[selectedDate]}
-              onSave={target => staffing.save(selectedDate, target)} onDirtyChange={setStaffingDirty} />
+            <h2>Day and Night Coverage</h2>
+            {coverageRows ? <CoverageSummary date={selectedDate} rows={coverageRows} target={staffingTarget(selectedDate)} />
+              : <p role="status">{coverageRows === null ? "Roster is unavailable." : "Loading roster…"}</p>}
+
             {dayRows?.length ? <ul className={styles.shiftList}>
               {dayRows.map(row => {
-                const status = row.shift_status === "COVERED" ? "已有替班" : row.parent_shift_id ? "替班" :
-                  row.shift_status === "ABSENT" ? "缺勤" : row.shift_status === "SICK" ? "病假" : null;
+                const status = row.shift_status === "COVERED" ? "Covered shift" : row.parent_shift_id ? "Cover shift" :
+                  row.shift_status === "ABSENT" ? "Absent" : row.shift_status === "SICK" ? "Sick" : null;
                 const startDay = melbourneDate(Date.parse(row.shift_start)), endDay = melbourneDate(Date.parse(row.shift_end));
                 return <li className={styles.shiftCard} key={row.id}>
                   <div><strong>{staffName(row.staff_id)}</strong>
-                    <span>{startDay < selectedDate ? "上日 " : ""}{fmtTime(row.shift_start)}–{fmtTime(row.shift_end)}{endDay > startDay ? "（跨日）" : ""}</span>
+                    <span>{startDay < selectedDate ? "Previous day " : ""}{fmtTime(row.shift_start)}–{fmtTime(row.shift_end)}{endDay > startDay ? " (overnight)" : ""}</span>
                     {status && <small>{status}</small>}
                   </div>
-                  <details><summary aria-label={`班次操作：${staffName(row.staff_id)}`}>⋯</summary>
+                  <details><summary aria-label={`Shift actions: ${staffName(row.staff_id)}`}>⋯</summary>
                     <div className={styles.controls}><button type="button" onClick={() => {
                       openDrawerForEditShift({ ...row, shift_id: row.id });
-                    }}>编辑</button>
+                    }}>Edit</button>
                     {!row.parent_shift_id && ["SCHEDULED", "COVERED"].includes(row.shift_status ?? "SCHEDULED") &&
-                      <button type="button" onClick={() => setCoverAt(row)}>部分替班</button>}
-                    <a href={`/manager/clock-adjustment?date=${startDay}#shift-${row.id}`}>打卡与全部替班</a></div>
+                      <button type="button" onClick={() => setCoverAt(row)}>Arrange Cover</button>}
+                    <a href={`/manager/clock-adjustment?date=${startDay}#shift-${row.id}`}>View Attendance</a></div>
                   </details>
                 </li>;
               })}
-            </ul> : coverageRows ? <p>当天没有班次。</p> : null}
+            </ul> : coverageRows ? <p>No shifts for this date.</p> : null}
           </div>
+          <section className={styles.panel} aria-label="Daily unavailability">
+            <div className={styles.dayHead}><h2>Unavailability</h2>
+              <button type="button" onClick={() => openDrawerForUnavailable("", (rosterWeekday(selectedDate) + 3) % 7)}>
+                Add Unavailability
+              </button>
+            </div>
+            {Object.entries(eventGrid).flatMap(([staffId, days]) => (days[(rosterWeekday(selectedDate) + 3) % 7] ?? [])
+              .filter(event => getEventCategory(event.reason, event.kind) === "UNAVAILABLE")
+              .map(event => <article className={styles.workCard} key={event.kind + event.id}>
+                <strong>{staffName(staffId)} · {unavailableLabel(event.start_at, event.end_at)}</strong>
+                <small>{event.isSkippedThisWeek ? "Skipped this week" : event.kind === "recurring" ? "Weekly" : "One-off"}</small>
+                {event.reason && <span>{event.reason}</span>}
+                <button type="button" onClick={() => {
+                  openDrawerForUnavailable(staffId, (rosterWeekday(selectedDate) + 3) % 7);
+                  editAvailabilityEvent(event);
+                }}>Edit Unavailability</button>
+              </article>))}
+          </section>
         </section>
+        {!dayView && <section className={styles.mobileWeekOnly} aria-label="Weekly Roster">
+          {weekDates.map(date => <article className={styles.panel} key={date}>
+            <div className={styles.dayHead}><strong>{rosterDateLabel(date)}</strong>
+              <button type="button" onClick={() => {
+                if (!discardStaffing()) return;
+                setSelectedDate(date); setView("day");
+              }}>Open Day</button></div>
+            {coverageRows && <CoverageSummary date={date} rows={coverageRows} target={staffingTarget(date)} />}
+          </article>)}
+        </section>}
 
-        <div className={styles.weekOnly}>
-        <div
-          style={{
-            border: `1px solid ${BORDER}`,
-            borderRadius: 18,
-            background: CARD_BG,
-            padding: 18,
-            marginBottom: 16,
-            boxShadow: "0 8px 24px rgba(0,0,0,0.05)",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "flex-start",
-              gap: 18,
-              flexWrap: "wrap",
-              marginBottom: 16,
-            }}
-          >
-            <div>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>Week range</div>
-              <div style={{ fontWeight: 800, fontSize: 18, color: TEXT }}>{weekRangeText(weekStart)}</div>
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 10, alignItems: "flex-end" }}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                {actionButton("＋ 添加班次", () => setCreateAt({ date: selectedDate }), { primary: true, disabled: busy })}
-              </div>
-
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                {subtleButton("Copy Prev", handleCopyFromPreviousWeek, {
-                  disabled: copyLoading || ratesLoading || pubLoading,
-                })}
-                {subtleButton(
-                  "Update Rates",
-                  async () => {
-                    if (!confirm("Apply the latest pay rates to all shifts in this week?")) return;
-                    await applyLatestRatesForWeek();
-                  },
-                  {
-                    disabled: copyLoading || ratesLoading || pubLoading,
-                  }
-                )}
-                {subtleButton("Refresh", loadAll, {
-                  disabled: copyLoading || ratesLoading || pubLoading,
-                })}
-                {subtleButton("Export CSV", exportWeekCSV, {
-                  disabled: copyLoading || ratesLoading || pubLoading,
-                })}
-                {!isPublished
-                  ? actionButton("Publish", publishWeek, {
-                      primary: true,
-                      disabled: pubLoading || copyLoading || ratesLoading,
-                    })
-                  : actionButton("Unpublish", unpublishWeek, {
-                      danger: true,
-                      disabled: pubLoading || copyLoading || ratesLoading,
-                    })}
-              </div>
-            </div>
-          </div>
-
-          <StaffingOverride key={`${selectedDate}:${staffingRevision}`} date={selectedDate} target={staffing.targets[selectedDate]}
-            onSave={target => staffing.save(selectedDate, target)} onDirtyChange={setStaffingDirty} />
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-            {statCard("Week start", weekStart)}
-            {statCard(
-              "Roster status",
-              "",
-              undefined,
-              isPublished ? badge("PUBLISHED", "green") : badge("DRAFT", "yellow")
-            )}
+        <details className={styles.panel}>
+          <summary>Summary · Payroll and Sales</summary>
+          {manualPayroll?.rows === null && <p>Manual work is unavailable. Payroll totals may be incomplete.</p>}
+          <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 12 }}>
             {statCard("Payroll hours", `${weekActualPayrollHours.toFixed(2)}h`, WAK_BLUE)}
             {statCard("Actual payroll", fmtMoney(weekActualPayrollPay), WAK_RED)}
             {statCard("Week net sales", weekTotalNetSales > 0 ? fmtMoney(weekTotalNetSales) : "No data", WAK_BLUE)}
-            {statCard(
-              "Actual Labour / Net Sales",
-              weekActualLabourNetPct !== null ? fmtPercent(weekActualLabourNetPct) : "—",
-              labourPctColor(weekActualLabourNetPct)
-            )}
+            {statCard("Actual Labour / Net Sales",
+              weekActualLabourNetPct !== null ? fmtPercent(weekActualLabourNetPct) : "—", labourPctColor(weekActualLabourNetPct))}
           </div>
-        </div>
-
-
+        </details>
+        <div className={styles.weekOnly}>
         <div
           style={{
             border: `1px solid ${BORDER}`,
@@ -2925,9 +2778,9 @@ export default function RosterWeek() {
 
                         <div style={{ fontSize: 12, color: MUTED, marginTop: 2 }}>{fmtHeaderDate(dayDates[i])}</div>
                         <div style={{ margin: "6px 0" }}>
-                          {coverageRows ? <CoverageSummary compact date={dayISO} rows={coverageRows} target={staffing.targets[dayISO]} /> : null}
+                          {coverageRows ? <CoverageSummary compact date={dayISO} rows={coverageRows} target={staffingTarget(dayISO)} /> : null}
                         </div>
-                        {subtleButton("＋ 添加班次", () => setCreateAt({ date: dayISO }), { disabled: busy })}
+                        {subtleButton("Add Shift", () => setCreateAt({ date: dayISO }), { disabled: busy })}
 
                         {holidayLabel ? (
                           <div style={{ fontSize: 12, color: HOLIDAY_TEXT, marginTop: 4, fontWeight: 700 }}>
@@ -2935,6 +2788,7 @@ export default function RosterWeek() {
                           </div>
                         ) : null}
 
+                        <details style={{ marginTop: 8 }}><summary>Summary</summary>
                         {(() => {
                           const salesInfo = getSalesForDay(dayISO);
                           const dayNetSales = salesInfo.value;
@@ -2986,6 +2840,7 @@ export default function RosterWeek() {
                             </div>
                           );
                         })()}
+                        </details>
                       </th>
                     );
                   })}
@@ -3061,12 +2916,14 @@ export default function RosterWeek() {
                         return cat === "UNAVAILABLE";
                       });
 
-                      const hasActiveUnav = dayUnav.some((u) => !(u.kind === "recurring" && u.isSkippedThisWeek));
+                      const hasActiveUnav = dayUnav.some(u => !u.isSkippedThisWeek && isAllDayWindow(u.start_at, u.end_at));
 
                       return (
                         <td
                           key={`${sid}-${dayIdx}`}
-                          onClick={() => openDrawerFromCell(sid, dayIdx)}
+                          onClick={() => {
+                            if (isStaffActive(sid)) setCreateAt({ date: shiftRosterDate(weekStart, dayIdx), staffId: sid });
+                          }}
                           style={{
                             borderRight: `1px solid ${BORDER}`,
                             borderBottom: `1px solid ${BORDER}`,
@@ -3158,7 +3015,7 @@ export default function RosterWeek() {
 
                               {dayUnav.slice(0, 3).map((u, idx) => (
                                 <div key={`${u.kind}-${u.id}-${idx}`} style={{ fontSize: 12, color: TEXT, marginTop: 4 }}>
-                                  {fmtTime(u.start_at)}–{fmtTime(u.end_at)}
+                                  {unavailableLabel(u.start_at, u.end_at)}
                                   {u.reason ? ` | ${u.reason}` : ""}
                                   {u.kind === "recurring"
                                     ? u.isSkippedThisWeek
@@ -3210,12 +3067,11 @@ export default function RosterWeek() {
 
                                   {note ? <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>Note: {note}</div> : null}
 
-                                  <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>
-                                    {r.hours_worked.toFixed(2)}h | Rate ${Number(r.applied_rate ?? 0).toFixed(2)}
-                                  </div>
-                                  <div style={{ fontSize: 12, color: TEXT, marginTop: 2 }}>
-                                    Wage ${Number(r.estimated_wage ?? 0).toFixed(2)}
-                                  </div>
+                                  <details onClick={event => event.stopPropagation()} style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>
+                                    <summary>Summary</summary>
+                                    <div>{r.hours_worked.toFixed(2)}h · Rate ${Number(r.applied_rate ?? 0).toFixed(2)}</div>
+                                    <div>Wage ${Number(r.estimated_wage ?? 0).toFixed(2)}</div>
+                                  </details>
                                 </div>
                               );
                             })}
@@ -3224,6 +3080,9 @@ export default function RosterWeek() {
                           {dayRows.length === 0 && dayLeaves.length === 0 && dayUnav.length === 0 ? (
                             <div style={{ fontSize: 12, color: "#9CA3AF" }}>Click to add</div>
                           ) : null}
+                          {isStaffActive(sid) && <button type="button" onClick={event => {
+                            event.stopPropagation(); openDrawerForUnavailable(sid, dayIdx);
+                          }} style={{ marginTop: 6, background: "none", border: 0, color: WAK_BLUE, cursor: "pointer" }}>Availability</button>}
                         </td>
                       );
                     })}
@@ -3241,15 +3100,10 @@ export default function RosterWeek() {
                         width: 100,
                       }}
                     >
-                      <div style={{ fontSize: 12, color: MUTED }}>Total Hours</div>
-                      <div style={{ fontWeight: 900, color: TEXT, marginBottom: 10 }}>
-                        {Number(weeklySummaryByStaff[sid]?.totalHours ?? 0).toFixed(2)}h
-                      </div>
-
-                      <div style={{ fontSize: 12, color: MUTED }}>Wage</div>
-                      <div style={{ fontWeight: 900, color: WAK_RED }}>
-                        ${Number(weeklySummaryByStaff[sid]?.wage ?? 0).toFixed(2)}
-                      </div>
+                      <details><summary>Summary</summary>
+                        <div>{Number(weeklySummaryByStaff[sid]?.totalHours ?? 0).toFixed(2)}h</div>
+                        <div>{fmtMoney(weeklySummaryByStaff[sid]?.wage ?? 0)}</div>
+                      </details>
                     </td>
                   </tr>
                 ))}

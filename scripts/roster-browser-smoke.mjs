@@ -15,7 +15,7 @@ const siteIp = (await readFile("lib/server/storeAccess.ts", "utf8")).match(/ALLO
 const actors = ["OWNER", "MANAGER", "STAFF"].map((role, n) => {
   const id = "00000000-0000-4000-8000-00000000000" + (n + 1);
   const token = "fixture-" + role.toLowerCase();
-  const name = ["Alex (演示)", "Sam (演示)", "Jamie (演示)"][n];
+  const name = ["Alex (demo)", "Sam (demo)", "Jamie (demo)"][n];
   const user = { id, aud: "authenticated", role: "authenticated", user_metadata: {}, app_metadata: {} };
   return { id, token, user, role, full_name: name, preferred_name: name, is_active: true, single_login_token: token + "-session" };
 });
@@ -27,14 +27,23 @@ function shift(id, staff, day, start, end, data = {}) {
     shift_status: "SCHEDULED", parent_shift_id: null, break_minutes: 0, hourly_rate: 24, ...data };
 }
 const shifts = [
-  shift(1, alex, date, "10:30", "21:00"),
+  shift(1, alex, date, "10:30", "17:00"),
   shift(2, sam, date, "17:00", "21:00", { break_minutes: 15 }),
   shift(3, jamie, date, "17:00", "18:00"),
   shift(4, jamie, date, "19:00", "21:00"),
 ];
-const clocks = [{ id: 1, shift_id: 1, staff_id: alex.id, clock_in_at: shifts[0].shift_start, clock_out_at: shifts[0].shift_end }];
+const raw2 = rosterShiftTimes("2026-11-25", "17:00", "21:00");
+const clocks = [
+  { id: 1, shift_id: 1, staff_id: alex.id, clock_in_at: shifts[0].shift_start, clock_out_at: shifts[0].shift_end, adjusted_at: null },
+  { id: 2, shift_id: null, staff_id: sam.id, clock_in_at: raw2.startISO, clock_out_at: raw2.endISO, adjusted_at: null },
+];
+const unavailable = [{ id: 88, store_id: store, staff_id: jamie.id, reason: "Appointment (demo)",
+  start_at: rosterShiftTimes(date, "10:30", "15:00").startISO, end_at: rosterShiftTimes(date, "10:30", "15:00").endISO }];
+const history = [];
+const staffingRows = [];
+const manualRows = [];
 const writes = [];
-let seq = 10, heldInsert = null, failParentOnce = false;
+let seq = 10;
 const fixture = createServer(async (req, res) => {
   const url = new URL(req.url, backend);
   const actor = actors.find(a => `Bearer ${a.token}` === req.headers.authorization);
@@ -51,6 +60,7 @@ const fixture = createServer(async (req, res) => {
     const dot = val.indexOf(".");
     const op = val.slice(0, dot), operand = val.slice(dot + 1);
     const field = row[key];
+    if (op === "not") return operand === "is.null" ? field != null : true;
     if (op === "eq") return key.includes("_at") || /shift_(start|end)/.test(key) ?
       Date.parse(field) === Date.parse(operand) : String(field) === operand;
     if (op === "in") return operand.slice(1, -1).split(",").includes(String(field));
@@ -62,22 +72,45 @@ const fixture = createServer(async (req, res) => {
     return true;
   });
   if (req.method === "POST" || req.method === "PATCH") {
-    if (!actor || actor.role === "STAFF" || table !== "shifts") return reply(403, {});
+    const server = req.headers.authorization === "Bearer fixture-only-server";
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
+    if (table === "wak_save_roster_staffing" && server) {
+      const { p_actor, p_kind, p_date, p_values, p_expected } = body;
+      const prior = staffingRows.find(row => row.kind === p_kind && row.effective_date === p_date)?.id ?? null;
+      if (prior !== p_expected) return reply(409, { message: "STAFFING_CONFLICT" });
+      const row = { id: seq++, store_id: store, kind: p_kind, effective_date: p_date, weekly: p_kind === "weekly" ? p_values : null,
+        override: p_kind === "date" ? p_values : null, changed_at: new Date().toISOString(),
+        profiles: { full_name: actors.find(person => person.id === p_actor)?.full_name } };
+      staffingRows.unshift(row);
+      return reply(200, row.id);
+    }
+    if (table === "wak_save_manual_work" && server) {
+      if (body.p_id) {
+        const row = manualRows.find(record => record.id === body.p_id);
+        if (!row || row.version_id !== body.p_version) return reply(409, { message: "MANUAL_VERSION_CONFLICT" });
+        Object.assign(row, { status: "READY", payable_start_at: row.actual_start_at, payable_end_at: row.actual_end_at,
+          reviewed_at: new Date().toISOString(), reviewed_by: body.p_actor, version_id: seq++ });
+        return reply(200, row.id);
+      }
+      const prior = manualRows.find(row => row.staff_id === body.p_staff && row.actual_start_at === body.p_start &&
+        row.actual_end_at === body.p_end && row.matched_shift_id === body.p_shift);
+      if (prior) return reply(200, prior.id);
+      const row = { id: seq++, version_id: seq++, store_id: store, staff_id: body.p_staff, status: "NEEDS_REVIEW",
+        reason_note: body.p_note, created_at: new Date().toISOString(), created_by: body.p_actor,
+        actual_start_at: body.p_start, actual_end_at: body.p_end, manual_hourly_rate: body.p_rate, matched_shift_id: body.p_shift };
+      manualRows.push(row);
+      return reply(200, row.id);
+    }
+    const collection = table === "shifts" ? shifts : table === "staff_unavailability" ? unavailable : null;
+    if (!collection || (!server && (!actor || actor.role === "STAFF"))) return reply(403, {});
     if (req.method === "POST") {
-      const hold = heldInsert;
-      if (hold) { heldInsert = null; await hold.promise; }
-      shifts.push({ id: seq++, parent_shift_id: null, ...body });
+      collection.push({ id: seq++, parent_shift_id: null, ...body });
       writes.push({ table, method: req.method, body });
       return res.writeHead(201).end();
     }
-    if (body.shift_status === "COVERED" && failParentOnce) {
-      failParentOnce = false;
-      return reply(503, { message: "fixture failure" });
-    }
-    const selected = shifts.filter(filter);
+    const selected = collection.filter(filter);
     selected.forEach(row => Object.assign(row, body));
     writes.push({ table, method: req.method, body });
     return reply(200, req.headers.accept?.includes("vnd.pgrst.object") ? selected[0] : selected);
@@ -85,6 +118,8 @@ const fixture = createServer(async (req, res) => {
   let list = table === "profiles" ? actors
     : table === "staff_pay_rates" ? actors.map(actor => ({ staff_id: actor.id, store_id: store, ...rate }))
     : table === "shifts" ? shifts : table === "time_clock" ? clocks
+    : table === "staff_unavailability" ? unavailable : table === "work_periods" ? history
+    : table === "roster_staffing_changes" ? staffingRows : table === "wak_manual_work_records" ? manualRows
     : table === "shift_costs" ? shifts.map(s => ({
       ...s, shift_id: s.id, hours_worked: 4, applied_rate: s.hourly_rate, estimated_wage: 4 * s.hourly_rate,
     })) : [];
@@ -121,125 +156,165 @@ try {
     return page;
   }
   const button = (scope, name) => scope.getByRole("button", { name, exact: true });
-  const picker = page => page.getByLabel("选择日期", { exact: true });
-  const coverage = scope => scope.getByLabel("排班覆盖", { exact: true }).first();
+  const picker = page => page.getByLabel("Choose Date", { exact: true });
+  const coverage = scope => scope.getByLabel("Staffing coverage", { exact: true }).first();
   if (out) await mkdir(out, { recursive: true });
   const shot = async (page, name) => {
     if (out) await page.screenshot({ path: path.join(out, name + ".png"), fullPage: false, animations: "disabled" });
   };
 
-  const mobile = await pageFor(alex, 390, "/manager/roster-week");
-  await picker(mobile).fill(date);
-  const day = mobile.getByRole("region", { name: "日排班" });
-  await coverage(day).getByText("18:00–19:00 缺 1 人").waitFor();
+  const mobile = await pageFor(alex, 390, "/manager/roster-week?date=" + date);
+  const dayView = mobile.getByRole("region", { name: "Daily Roster" });
+  await coverage(dayView).getByText("Day 1/1 · Covered", { exact: true }).waitFor();
   assert.equal(await mobile.getByRole("table").count(), 0);
   assert(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-  assert.equal(await day.getByText("10:30–21:00", { exact: true }).count(), 1);
-  await shot(mobile, "01-roster-mobile");
-  await button(mobile, "下一天").click();
-  assert.equal(await picker(mobile).inputValue(), "2026-11-21");
-  await button(mobile, "上一周").click();
-  assert.equal(await picker(mobile).inputValue(), "2026-11-14");
-  await button(mobile, "下一周").click();
-  await button(mobile, "上一天").click();
-  assert.equal(await picker(mobile).inputValue(), date);
-  assert.equal(writes.length, 0, "Viewing next week must not copy any shifts");
-  await day.getByText("调整当日需求", { exact: true }).click();
-  await day.getByRole("spinbutton", { name: "Night" }).fill("4");
-  await button(day, "保存需求").click();
-  await coverage(day).getByText("Night 2–3/4 · 缺 2 人").waitFor();
-  await mobile.reload();
-  await picker(mobile).fill(date);
-  await coverage(day).getByText("Night 2–3/4 · 缺 2 人").waitFor();
+  const editor = mobile.getByRole("dialog", { name: "Manage Roster" });
+  const openAlexEditor = async () => {
+    const actions = dayView.locator('summary[aria-label="Shift actions: Alex (demo)"]');
+    if (!await actions.evaluate(node => node.parentElement.open)) await actions.click();
+    await button(dayView, "Edit").click();
+  };
+  await openAlexEditor();
+  assert.equal(await editor.locator("button").filter({ hasText: /^Day/ }).first().getAttribute("aria-pressed"), "true");
+  await editor.getByRole("button", { name: /Night/ }).click();
+  await button(editor, "Save Shift").click();
+  await editor.waitFor({ state: "hidden" });
+  await dayView.locator("li").filter({ has: mobile.locator('summary[aria-label="Shift actions: Alex (demo)"]') })
+    .getByText("17:00–21:00", { exact: true }).waitFor();
+  assert.equal(shifts.find(row => row.id === 1).shift_start, rosterShiftTimes(date, "17:00", "21:00").startISO);
+  await openAlexEditor();
+  assert.equal(await editor.locator("button").filter({ hasText: /^Night/ }).first().getAttribute("aria-pressed"), "true");
+  await editor.locator("button").filter({ hasText: /^Day/ }).first().click();
+  await button(editor, "Save Shift").click();
+  await dayView.getByText("10:30–17:00", { exact: true }).waitFor();
+  await openAlexEditor();
+  await editor.getByRole("button", { name: /Full day/ }).click();
+  await shot(mobile, "02-mobile-edit-shift");
+  await button(editor, "Save Shift").click();
+  await dayView.getByText("10:30–21:00", { exact: true }).waitFor();
+  assert.equal(shifts.find(row => row.id === 1).shift_end, rosterShiftTimes(date, "10:30", "21:00").endISO);
+  assert.equal(shifts.length, 4);
+  await coverage(dayView).getByText("Night 2–3/3 · Short 1", { exact: true }).click();
+  await coverage(dayView).getByText("18:00–19:00 · Short 1", { exact: true }).waitFor();
+  await shot(mobile, "01-mobile-roster");
+  await dayView.getByText("Jamie (demo) · Unavailable 10:30–15:00", { exact: true }).waitFor();
+  await button(dayView, "Edit Unavailability").click();
+  assert.ok(await editor.getByRole("radio", { name: "Specific times" }).isChecked());
+  await shot(mobile, "03-mobile-unavailability");
+  await editor.getByRole("radio", { name: "All day" }).check();
+  assert.equal(await editor.getByLabel("Unavailable From").count(), 0);
+  await button(editor, "Save Unavailability").click();
+  await dayView.getByText("Jamie (demo) · All day unavailable", { exact: true }).waitFor();
+  assert.equal(shifts.length, 4);
+  await mobile.getByText("More", { exact: true }).click();
+  await mobile.getByText("Staffing Requirements", { exact: true }).click();
+  await mobile.getByLabel("Override Day", { exact: true }).fill("0");
+  await button(mobile, "Save Date Override").click();
+  await coverage(dayView).getByText("Day 1/0 · Over by 1", { exact: true }).waitFor();
+  const another = await pageFor(alex, 390, "/manager/roster-week?date=" + date);
+  await another.getByRole("region", { name: "Daily Roster" }).getByText("Day 1/0 · Over by 1", { exact: true }).waitFor();
+  await shot(mobile, "04-mobile-staffing");
+  mobile.once("dialog", dialog => dialog.accept());
+  await button(mobile, "Use Weekly Rule").click();
+  await coverage(dayView).getByText("Day 1/1 · Covered", { exact: true }).waitFor();
+  await mobile.getByLabel("Effective from", { exact: true }).fill("2070-01-01");
+  await mobile.getByLabel("Friday Night", { exact: true }).fill("6");
+  await button(mobile, "Save Weekly Rule").click();
+  await mobile.getByText("Staffing requirements saved.", { exact: true }).waitFor();
+  await coverage(dayView).getByText("Night 2–3/3 · Short 1", { exact: true }).waitFor();
+  await button(mobile, "Week").click();
+  await button(mobile, "Next Week").click();
+  await mobile.getByRole("region", { name: "Weekly Roster" }).waitFor();
+  assert(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.equal(shifts.length, 4);
 
-  await day.locator("summary").getByText("⋯").first().click();
-  await button(day, "编辑").first().click();
-  const editor = mobile.getByRole("dialog", { name: "班次及可用时间" });
-  await editor.getByLabel("编辑结束时间").fill("20:45");
-  mobile.once("dialog", dialog => dialog.dismiss());
-  await button(editor, "关闭编辑").click();
-  assert.equal(await editor.getByLabel("编辑结束时间").inputValue(), "20:45");
-  await button(editor, "保存修改").click();
-  await day.getByText("10:30–20:45", { exact: true }).waitFor();
-
-  await button(mobile, "下一天").click();
-  await button(day, "＋ 添加班次").click();
-  const create = mobile.getByRole("dialog", { name: "添加班次" });
-  await create.getByLabel("员工", { exact: true }).selectOption(alex.id);
-  await create.getByRole("button", { name: /Full day/ }).click();
-  await create.getByText(/11月21日星期六.*10:30–21:00/).waitFor();
-  await shot(mobile, "02-roster-create-mobile");
-  let unlock;
-  heldInsert = { promise: new Promise(resolve => { unlock = resolve; }) };
-  const saveResponse = mobile.waitForResponse(r => r.url().endsWith("/api/manager/roster-shifts") && r.request().method() === "POST");
-  await button(create, "确认创建").evaluate(b => { b.click(); b.click(); });
-  await button(create, "保存中…").waitFor();
-  assert.equal(await button(create, "保存中…").isEnabled(), false);
-  unlock();
-  assert.equal((await saveResponse).status(), 201);
-  await day.getByText("10:30–21:00", { exact: true }).waitFor();
-  assert.equal(shifts.filter(row => row.shift_start === rosterShiftTimes("2026-11-21", "10:30", "21:00").startISO).length, 1);
+  const desktop = await pageFor(alex, 1440, "/manager/roster-week?date=" + date);
+  await desktop.getByRole("table").getByText("Day 1/1 · Covered", { exact: true }).waitFor();
+  await shot(desktop, "05-desktop-roster");
 
   const clock = await pageFor(alex, 390, "/manager/clock-adjustment?date=" + date);
-  await coverage(clock).getByText("Day 1/1 · 足够").waitFor();
-  await shot(clock, "03-clock-date-mobile");
-  await clock.getByLabel("员工筛选").selectOption(alex.id);
-  await clock.locator('input[type="datetime-local"]').first().fill("2026-11-20T10:39");
-  clock.once("dialog", dialog => dialog.dismiss());
-  await button(clock, "下一周").click();
-  assert.equal(await picker(clock).inputValue(), date);
-  assert.equal(await clock.locator('input[type="datetime-local"]').first().inputValue(), "2026-11-20T10:39");
+  const summary = clock.getByRole("region", { name: "Summary" });
+  await clock.getByRole("heading", { name: "Clock Adjustment" }).waitFor();
+  assert.equal(await button(clock, "Add Shift").count(), 0);
+  await summary.getByText("1 clock record · 0 manual records", { exact: true }).waitFor();
+  await button(clock, "Payroll Week").click();
+  await summary.getByText("2 clock records · 0 manual records", { exact: true }).waitFor();
+  await clock.getByText(/Thursday.*19 November 2026.*Wednesday.*25 November 2026/).waitFor();
+  await shot(clock, "09-mobile-clock-week");
+  await button(clock, "Previous Week").click();
+  await summary.getByText("0 clock records · 0 manual records", { exact: true }).waitFor();
+  await button(clock, "Next Week").click();
+  await summary.getByText("2 clock records · 0 manual records", { exact: true }).waitFor();
+  await button(clock, "Custom Range").click();
+  await clock.getByLabel("Start Date").fill("2026-11-20");
+  await clock.getByLabel("End Date").fill("2026-11-25");
+  await summary.getByText("2 clock records · 0 manual records", { exact: true }).waitFor();
+  await clock.getByLabel("Employee Filter").selectOption(jamie.id);
+  await summary.getByText("0 clock records · 0 manual records", { exact: true }).waitFor();
+  await button(clock, "Add Work Record").click();
+  const work = clock.getByRole("dialog", { name: "Add Work Record" });
+  assert.equal(await work.getByLabel("Work date (Melbourne)").inputValue(), date);
+  await work.getByLabel("Work date (Melbourne)").fill("2026-11-25");
+  await work.getByRole("button", { name: /Night/ }).click();
+  await work.getByLabel("Reason").fill("Called in with no roster or device clock (demo).");
+  await shot(clock, "07-mobile-manual-work");
+  await button(work, "Save for Review").click();
+  await clock.getByText("Needs review · not included in payroll", { exact: true }).waitFor();
+  assert.equal(manualRows.length, 1);
+  assert.equal(await summary.getByText("0.00h", { exact: true }).count(), 1);
   clock.once("dialog", dialog => dialog.accept());
-  await button(clock, "下一周").click();
-  await coverage(clock).getByText("Day 0/1 · 缺 1 人").waitFor();
-  assert.equal(await picker(clock).inputValue(), "2026-11-27");
-  assert.equal(await clock.getByLabel("员工筛选").inputValue(), alex.id);
-  await button(clock, "＋ 添加班次").click();
-  const clockCreate = clock.getByRole("dialog", { name: "添加班次" });
-  await clockCreate.getByRole("button", { name: /Night/ }).click();
-  await clockCreate.getByText(/11月27日星期五.*17:00–21:00/).waitFor();
-  await button(clockCreate, "确认创建").click();
-  await clock.getByText("班次已创建。", { exact: true }).waitFor();
+  await button(clock, "Approve Work Record").click();
+  await summary.getByText("4.00h", { exact: true }).waitFor();
+  await summary.getByText("$96.00", { exact: true }).waitFor();
+  await shot(clock, "06-mobile-clock");
+  assert.equal(clocks.length, 2);
+  assert.equal(shifts.length, 4);
+  const clockDesktop = await pageFor(alex, 1366, "/manager/clock-adjustment?date=2026-11-25");
+  await clockDesktop.getByText("Approved · 4.00h", { exact: true }).waitFor();
+  await shot(clockDesktop, "08-desktop-clock");
+  const staffPayroll = await pageFor(alex, 1366, "/owner/staff-summary");
+  await staffPayroll.locator('input[type="date"]').first().fill("2026-11-25");
+  await staffPayroll.locator('input[type="date"]').nth(1).fill("2026-11-25");
+  await button(staffPayroll, "Apply").click();
+  await staffPayroll.getByText("$96.00", { exact: true }).first().waitFor();
 
-  const desktop = await pageFor(alex, 1450, "/manager/roster-week");
-  await picker(desktop).fill(date);
-  const friday = desktop.locator("th").filter({ hasText: "Fri" }).first();
-  await friday.getByText("Day 1/1 · 足够").waitFor();
-  await shot(desktop, "04-roster-desktop");
-  await button(friday, "＋ 添加班次").click();
-  await desktop.getByRole("dialog", { name: "添加班次" }).getByText(/11月20日星期五/).waitFor();
-  await button(desktop, "关闭").click();
-  await button(desktop, "切换到日视图").click();
-  await desktop.getByRole("region", { name: "日排班" }).waitFor();
-
-  async function api(actor, values, onsite = false) {
-    return fetch(app + "/api/manager/roster-shifts", { method: "POST", headers: {
+  async function api(actor, url, values, method = "POST") {
+    return fetch(app + "/api/manager/" + url, { method, headers: {
       "Content-Type": "application/json", ...(actor ? { Authorization: `Bearer ${actor.token}` } : {}),
-      ...(onsite ? { "x-forwarded-for": siteIp } : {}),
+      ...(actor?.role === "STAFF" ? { "x-forwarded-for": siteIp } : {}),
     }, body: JSON.stringify(values) });
   }
-  const night = { date: "2026-11-27", staffId: alex.id, start: "17:00", end: "21:00", source: "clock" };
-  assert.equal((await api(null, night)).status, 401);
-  assert.equal((await api(jamie, night, true)).status, 403);
-  assert.equal((await api(sam, night)).status, 403);
-  assert.equal((await api(sam, night, true)).status, 200);
-  const retry = await api(alex, night);
-  assert.equal(retry.status, 200);
+  const night = { date: "2026-11-21", staffId: alex.id, start: "17:00", end: "21:00" };
+  assert.equal((await api(null, "manual-work", {})).status, 401);
+  assert.equal((await api(jamie, "manual-work", {})).status, 403);
+  assert.equal((await api(jamie, "roster-shifts", night)).status, 403);
+  const block = rosterShiftTimes(night.date, "10:30", "17:00");
+  unavailable.push({ id: 90, store_id: store, staff_id: alex.id, reason: null, start_at: block.startISO, end_at: block.endISO });
+  const boundarySafe = await api(alex, "roster-shifts", night);
+  assert.equal(boundarySafe.status, 201);
+  const retry = await api(alex, "roster-shifts", night);
   assert.equal((await retry.json()).duplicate, true);
-  assert.equal((await api(alex, { ...night, start: "18:00" })).status, 409);
-  assert.equal((await api(alex, { ...night, start: "10:30", end: "17:00" })).status, 201);
-  const cover = { date: "2026-11-27", staffId: jamie.id, start: "18:00", end: "19:00", source: "clock",
-    coverShiftId: shifts.find(row => row.shift_start === rosterShiftTimes("2026-11-27", "17:00", "21:00").startISO).id };
-  failParentOnce = true;
-  assert.equal((await api(alex, cover)).status, 409);
-  assert.equal((await api(alex, cover)).status, 200);
+  const workDay = { ...night, start: "10:30", end: "17:00" };
+  const warning = await api(alex, "roster-shifts", workDay);
+  assert.equal(warning.status, 409);
+  const proof = await warning.json();
+  assert.equal(proof.code, "UNAVAILABLE");
+  assert.match(proof.details[0], /10:30–17:00/);
+  assert.equal((await api(alex, "roster-shifts", { ...workDay, confirmation: proof.signature })).status, 201);
+  const first = shifts.find(row => row.id === 1);
+  history.push({ id: 1, matched_shift_id: first.id, status: "READY" });
+  assert.match(await (await api(alex, "roster-shifts", { ...workDay, date, shiftId: first.id, expected: first }, "PATCH")).text(), /reviewed attendance/);
+  const cover = { date: night.date, staffId: sam.id, start: "18:00", end: "19:00",
+    coverShiftId: shifts.find(row => row.shift_start === rosterShiftTimes(night.date, "17:00", "21:00").startISO).id };
+  assert.equal((await api(alex, "roster-shifts", cover)).status, 201);
+  assert.equal((await api(alex, "roster-shifts", cover)).status, 200);
   assert.equal(shifts.filter(row => row.parent_shift_id === cover.coverShiftId).length, 1);
-  assert.equal(shifts.find(row => row.id === cover.coverShiftId).shift_status, "COVERED");
-  assert.ok(writes.every(write => write.table === "shifts"));
-  assert.ok(writes.filter(write => write.method === "PATCH").every(write => !Object.hasOwn(write.body, "break_minutes")));
-  assert.equal(clocks.length, 1);
+  const child = shifts.find(row => row.parent_shift_id === cover.coverShiftId);
+  assert.match(await (await api(alex, "roster-shifts", { ...cover, coverShiftId: undefined,
+    shiftId: child.id, expected: child, end: "19:30" }, "PATCH")).text(), /cover relationship/);
+  assert.ok(!writes.some(write => write.table === "time_clock"));
   assert.deepEqual(errors, []);
-  console.log("Roster browser smoke passed: mobile, desktop, date navigation, drafts, create/edit, roles, overlap, cover retry, no clock writes.");
+  console.log("Browser checks: roster presets, responsive layouts, staffing cross-session, unavailable, payroll range, manual approval, permissions and cover protection.");
 } finally {
   await browser?.close();
   server.kill();

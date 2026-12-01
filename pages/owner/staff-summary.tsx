@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
+import { loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
+import { melbourneDate, rosterWeekday } from "../../lib/rosterCalendar";
+import { rosterRateColumn } from "../../lib/rosterCreateRate";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
 
 type Range = { startISO: string; endISO: string };
@@ -320,6 +323,7 @@ export default function OwnerStaffSummaryPage() {
   const [viewerRole, setViewerRole] = useState<string | null>(null);
 
   const isOwner = viewerRole === "OWNER";
+  const [manualWork, setManualWork] = useState<ManualWork[]>([]);
 
   async function loadPermission() {
     setAuthLoading(true);
@@ -402,7 +406,7 @@ export default function OwnerStaffSummaryPage() {
       const clockWindowStart = new Date(new Date(startISO).getTime() - 6 * 60 * 60 * 1000).toISOString();
       const clockWindowEnd = new Date(new Date(endISO).getTime() + 6 * 60 * 60 * 1000).toISOString();
 
-      const [shiftRes, clockRes, profileRes, rateRes, leaveRes] = await Promise.all([
+      const [shiftRes, clockRes, profileRes, rateRes, leaveRes, manual] = await Promise.all([
         supabase
           .from("shifts")
           .select("*")
@@ -429,6 +433,7 @@ export default function OwnerStaffSummaryPage() {
           .lt("start_at", endISO)
           .gt("end_at", startISO)
           .order("start_at", { ascending: true }),
+        loadManualWork(supabase, "MOOROOLBARK", fromDate, toDate).catch(() => null),
       ]);
 
       if (shiftRes.error) return setMsg("Error fetching shifts: " + shiftRes.error.message);
@@ -442,6 +447,8 @@ export default function OwnerStaffSummaryPage() {
       setProfiles((profileRes.data ?? []) as any);
       setPayRates((rateRes.data ?? []) as any);
       setLeaveRows((leaveRes.data ?? []) as any);
+      setManualWork(manual ?? []);
+      if (!manual) setMsg("Manual work is unavailable. Payroll totals may be incomplete.");
     } catch (e: any) {
       setMsg("Error: " + (e?.message ?? String(e)));
     } finally {
@@ -590,23 +597,28 @@ export default function OwnerStaffSummaryPage() {
   }, [shifts, selectedStaffId]);
 
   const rows = useMemo(() => {
-    return filteredShifts.map((shift) => {
+    const added = manualPay(manualWork.filter(row => selectedStaffId === "ALL" || selectedStaffId === row.staff_id), clocks);
+    const legacy = filteredShifts.flatMap((shift) => {
       const clock = findClockForShift(shift);
       const leave = findLeaveForShift(shift);
       const payroll = getPayrollResult(shift, clock, leave);
-
-      return {
-        shift,
-        clock,
-        leave,
-        payroll,
+      if (payroll.source === "ROSTER" && added.some(record => manualReplacesRoster(record.row, shift))) return [];
+      return [{
+        staffId: shift.staff_id,
         dayType: payroll.dayType,
         rate: payroll.rate,
         payrollHours: payroll.payrollHours,
         pay: payroll.pay,
-      };
+      }];
     });
-  }, [filteredShifts, clocks, leaveRows, weekdayRateByStaff]);
+    return [...legacy, ...added.map(({ row, hours, rate, pay }) => {
+      const date = melbourneDate(Date.parse(row.actual_start_at));
+      const weekday = rosterWeekday(date);
+      const dayType: DayType = rosterRateColumn(date, "clock") === "holiday_rate" ? "PUBLIC_HOLIDAY" :
+        weekday === 6 ? "SATURDAY" : weekday === 0 ? "SUNDAY" : "WEEKDAY";
+      return { staffId: row.staff_id, dayType, rate, payrollHours: hours, pay };
+    })];
+  }, [filteredShifts, clocks, leaveRows, weekdayRateByStaff, manualWork, selectedStaffId]);
 
   const overallSummary = useMemo(() => {
     let totalHours = 0;
@@ -642,7 +654,7 @@ export default function OwnerStaffSummaryPage() {
       if (!r.dayType) continue;
       if (!r.payrollHours || r.payrollHours <= 0) continue;
 
-      const staffId = r.shift.staff_id;
+      const staffId = r.staffId;
       const staffName = staffLabel(staffId);
 
       map[staffId] ??= {
@@ -701,7 +713,7 @@ export default function OwnerStaffSummaryPage() {
   }, [rows, nameById]);
 
   const staffOptions = useMemo(() => {
-    const staffIds = new Set<string>();
+    const staffIds = new Set<string>(manualWork.map(row => row.staff_id));
 
     profiles.forEach((profile) => {
       if (profile.id && profile.is_active === true) staffIds.add(profile.id);
@@ -726,7 +738,7 @@ export default function OwnerStaffSummaryPage() {
 
     list.sort((a, b) => a.name.localeCompare(b.name));
     return list;
-  }, [profiles, shifts, clocks, leaveRows, fromDate, toDate, nameById]);
+  }, [profiles, shifts, clocks, leaveRows, manualWork, fromDate, toDate, nameById]);
 
   const shownStaffCount = summaryByStaff.length;
 
