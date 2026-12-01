@@ -191,6 +191,37 @@
 .templateExample input, .templateExample textarea { background: white; display: block; width: 100%; }
 .templateExample button { margin-block: .25rem .55rem; }
 .priceBatch { max-height: min(52dvh, 38rem); overflow: auto; padding: .5rem; margin-top: .5rem; border: 1px solid #dbe3ed; border-radius: .5rem; }
+.ruleQuestions { max-width: 52rem; }
+.ruleSummaryLink { display: inline-block; color: #184a82; font-weight: 700; padding-block: .4rem; }
+.ruleQuestionSet, .ruleQuestion, .cutoffFields { display: grid; gap: .5rem; }
+.page .ruleQuestion { border: 1px solid #e0e8f2; padding: .55rem .65rem .65rem; border-radius: .65rem; min-width: 0; }
+.ruleQuestion > legend, .ruleSmallLegend { font-weight: 750; color: #17263d; padding-inline: .2rem; }
+.ruleSmallLegend { font-size: .9rem; }
+.ruleField { display: grid; gap: .18rem; min-width: 0; }
+.ruleField > label { font-weight: 650; }
+.ruleField input, .ruleField select, .ruleField textarea { width: 100%; min-width: 0; background: white; }
+.ruleGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .45rem .65rem; align-items: start; }
+.ruleGrid > p { grid-column: 1 / -1; margin: 0; }
+.ruleChoices { display: flex; flex-wrap: wrap; gap: .3rem; }
+.page label.ruleChoice { display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0 .4rem; border-radius: .45rem; border: 1px solid #d5dfea; gap: .25rem; }
+.page label.ruleChoice:has(input:checked) { background: #edf4fe; border-color: #bed0e8; color: #184a82; }
+.page .ruleChoice input { min-height: auto; accent-color: #1e5a9e; }
+.page .ruleFold, .page .settingsContacts { margin: .1rem 0 0; padding: .15rem .5rem .4rem; border: 1px solid #dbe3ed; border-radius: .55rem; }
+.ruleFold > summary, .settingsContacts > summary { min-height: 2.25rem; align-content: center; color: #184a82; }
+.ruleFold > div, .ruleFold > fieldset { margin-block-start: .45rem; }
+.page .ruleProductGroup { max-height: 16rem; overflow: auto; border: 1px solid #dbe3ed; border-radius: .4rem; padding: .35rem; }
+.ruleSummaryAnchor { scroll-margin-top: 1rem; }
+.ruleExecution { margin: .3rem 0; background: #edf4fe; border: 1px solid #d7e5f6; border-radius: .55rem; padding: .65rem .75rem; color: #17263d; }
+.ruleExecution h3 { margin: 0 0 .35rem; font-size: 1rem; color: #184a82; }
+.ruleExecution p { margin-bottom: .35rem; }
+.ruleExecution ul { margin: .25rem 0; padding-inline-start: 1.3rem; }
+.ruleExecution small { color: #41566e; }
+.rulesSave { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+@media (max-width: 30rem) {
+  .ruleGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ruleField:only-child { grid-column: 1 / -1; }
+  .ruleQuestions, .supplierDetail { padding-inline: .5rem; }
+}
 @media (max-width: 30rem) {
   .compactProduct { grid-template-columns: 3.75rem minmax(0, 1fr) auto; }
   .catalogueActions .secondarySmall { font-size: .8rem; padding-inline: .35rem; }

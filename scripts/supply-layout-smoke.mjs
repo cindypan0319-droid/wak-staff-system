@@ -28,6 +28,7 @@ const products = [
   ["mayo", "S-200", "Whole Egg Mayonnaise", "2.2 kg", "TUB", "12.00"],
   ["salt", "S-300", "Chicken Salt", "1 kg", "BAG", null],
   ["wrap", "W-100", "Food Wrap", "500 m", "ROLL", "12.00", "Example Packaging"],
+  ["cartons", "W-200", "Takeaway Cartons", "250 pack", "CTN", "32.00", "Example Packaging"],
 ].map(([id, code, name, pack, unit, price, supplier = "Example Foods"]) => ({ id, code, name, pack, unit, supplier, step: "1",
   price: price ? { amount: price, currency: "AUD", basis: "net", effective: null } : null, source: [], issues: [] }));
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3ioAAAAASUVORK5CYII=", "base64");
@@ -43,7 +44,10 @@ let manifest = {
   productPreferences: { fish: { favorite: true } }, invoicePhotos: {}, draft: {}, orders: [],
   methods: { '["Example Foods"]': { note: "", url: "https://example.test/order", contact: "Fixture contact", cadence: "weekly", days: [2, 5],
     cutoff: { mode: "day_before_end", daysBefore: "", weekday: 1, time: "" },
-    minimum: "200", amountBasis: "net", amountCurrency: "AUD", minQuantity: "3", minUnit: "CTN" } },
+    minimum: "200", amountBasis: "net", amountCurrency: "AUD", minQuantity: "3", minUnit: "CTN" },
+    '["Example Packaging"]': { url: "", note: "", cadence: "on_demand", lead: "", dayType: "business",
+      cutoff: { mode: "relative", daysBefore: "2", weekday: 1, time: "00:00" }, minQuantity: "10", minUnit: "CTN",
+      minQuantityScope: "order", amountCurrency: "AUD", amountBasis: "net" } },
   invoices: [], prices: {}, history: [], aliases: {}, legacy: [] },
 };
 const snapshot = role => ({ store, version, role, manifest, links: [], schema: "wak-supply-prod-v1" });
@@ -140,7 +144,7 @@ try {
   assert.equal(await owner.getByText("Fixture contact", { exact: true }).isVisible(), false);
   await owner.getByText("供应商详情", { exact: true }).click();
   await button(owner, "编辑供应商").click();
-  await owner.getByLabel("Ordering website").waitFor();
+  await owner.getByLabel("网站地址").waitFor();
   await button(owner, "关闭编辑").click();
   await owner.getByText("供应商详情", { exact: true }).click();
   await button(owner, "采购记录").click();
@@ -352,6 +356,77 @@ try {
   assert.equal(manifest.state.prices[JSON.stringify([store, "fish"])].amount, "60.25");
   assert.equal(manifest.state.prices[JSON.stringify([store, "salmon"])].amount, "26");
   assert.equal(manifest.state.orders.length, 0);
+
+  const settings = await pageFor("OWNER", false, 390, 844);
+  await settings.clock.setFixedTime(new Date("2026-12-01T02:00:00Z"));
+  await supplier(settings).selectOption("Example Packaging");
+  await openDetails(settings, /^供应商详情$/);
+  const summary = settings.getByRole("region", { name: "执行摘要" });
+  await summary.getByText(/2026-12-04（周五）.*2026-12-02（周三） 00:00 起/).waitFor();
+  await summary.getByText(/已保留的金额口径：AUD、不含 GST/).waitFor();
+  await button(settings, "编辑供应商").click();
+  const form = settings.locator("form").filter({ hasText: "怎么下单？" });
+  for (const title of ["怎么下单？", "哪天送货？", "最晚什么时候下单？", "至少买多少？"])
+    await form.getByRole("group", { name: title, exact: true }).waitFor();
+  assert.equal(await form.getByLabel("联系人").isVisible(), false);
+  assert.equal(await form.getByLabel("是否收运费").isVisible(), false);
+  assert.equal(await form.getByLabel("提前几天（自然日）").inputValue(), "2");
+  const select = (name) => form.getByRole("combobox", { name, exact: true });
+  assert.equal(await select("小时（24 小时制）").inputValue(), "00");
+  await select("截单方式").selectOption("");
+  assert.equal(await select("小时（24 小时制）").count(), 0);
+  await select("截单方式").selectOption("relative");
+  assert.equal(await form.getByLabel("提前几天（自然日）").inputValue(), "2");
+  assert.equal(await select("分钟").inputValue(), "00");
+  await select("最低订单要求").selectOption("amount");
+  assert.equal(await form.getByLabel("最低数量", { exact: true }).count(), 0);
+  assert.equal(await select("最低金额币种").inputValue(), "AUD");
+  await select("最低订单要求").selectOption("quantity");
+  assert.equal(await form.getByLabel("最低数量", { exact: true }).inputValue(), "10");
+  assert.equal(await select("最低数量单位").inputValue(), "CTN");
+  await form.getByRole("checkbox", { name: "邮箱", exact: true }).check();
+  await form.getByLabel("订购邮箱").fill("invalid@");
+  await select("最低数量单位").selectOption("");
+  await button(form, "保存供应商").click();
+  await form.getByText("邮箱格式不正确，请核对地址。", { exact: true }).waitFor();
+  await form.getByText("请选择最低数量单位。", { exact: true }).waitFor();
+  assert.equal(await form.getByLabel("提前几天（自然日）").inputValue(), "2");
+  await form.getByLabel("订购邮箱").fill("  Orders@Example.test  ");
+  await select("最低数量单位").selectOption("CTN");
+  await openDetails(form, /^更多设置$/);
+  assert.equal(await select("提前期按什么算").inputValue(), "business");
+  assert.equal(await form.getByLabel("提前期天数").inputValue(), "");
+  await form.getByText("更多设置", { exact: true }).click();
+  await openDetails(form, /^设置运费规则$/);
+  await select("是否收运费").selectOption("none");
+  await form.getByText(/已选择：无运费/).waitFor();
+  await select("是否收运费").selectOption("unknown");
+  await form.getByText("设置运费规则", { exact: true }).click();
+  await select("送货方式").selectOption("weekly");
+  await form.getByRole("checkbox", { name: "周五", exact: true }).check();
+  await select("截单方式").selectOption("day_before_end");
+  await form.getByText(/2026-12-03（周四） 全天可下单，2026-12-04（周五） 00:00 起不可下单/).waitFor();
+  assert.ok(await settings.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await form.getByRole("group", { name: "怎么下单？", exact: true }).evaluate(element => element.scrollIntoView({ block: "start" }));
+  await shot(settings, "供应商表单", false);
+  await button(form, "保存供应商").click();
+  await settings.getByText("供应商资料已保存。", { exact: true }).waitFor();
+  await summary.getByText(/整单至少 10 CTN（箱）/).waitFor();
+  await summary.evaluate(element => element.scrollIntoView({ block: "start" }));
+  await shot(settings, "保存后执行摘要", false);
+  const savedProfile = manifest.state.methods['["Example Packaging"]'];
+  assert.equal(savedProfile.email, "Orders@Example.test");
+  assert.equal(savedProfile.dayType, "business"); assert.equal(savedProfile.lead, "");
+  assert.equal(savedProfile.cutoff.daysBefore, "2", "inactive legacy settings are preserved");
+  assert.equal(savedProfile.minQuantity, "10"); assert.equal(savedProfile.amountBasis, "net");
+  await settings.reload();
+  await supplier(settings).selectOption("Example Packaging");
+  await openDetails(settings, /^供应商详情$/);
+  await summary.getByText(/整单至少 10 CTN（箱）/).waitFor();
+  await openDetails(summary, /查看计入最低数量/);
+  await summary.getByText(/Takeaway Cartons · CTN（箱）/).waitFor();
+  assert.equal(await summary.getByText(/Food Wrap/).count(), 0);
+  console.log("PASS supplier form: legacy date and GST interpretation, conditional fields, Chinese inline validation, precise email trimming, mobile changes and reload.");
   assert.deepEqual(pageErrors, []);
   console.log("PASS mobile, timezone calendar, no-cost sample, unpriced draft autosave, stale-device protection, manual + XLSX price review, confirmed-only English, and role/file checks.");
 } finally {

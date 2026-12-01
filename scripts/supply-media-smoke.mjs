@@ -98,6 +98,7 @@ try {
   }, legacy.buffer.toString("base64"));
   await page.goto(preview);
   await openDetails(page, /^供应商详情$/);
+  await openDetails(page, /^联系方式与补充说明$/);
   await text(page, "Legacy supplier note");
   assert.equal(await label(page, "Order note").inputValue(), "Legacy order note");
   await go(page, "Purchase History");
