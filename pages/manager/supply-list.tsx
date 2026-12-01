@@ -93,8 +93,11 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
       .catch(error => { if (mounted) setReadError(error instanceof Error ? error.message : "Could not open procurement data."); });
     return () => { mounted = false; };
   }, [adapter]);
-  const commit = useCallback(async (next: Data, message: string, importing = false) => {
-    if (active.current || !data) return false;
+  const commit = useCallback(async (next: Data, message: string, importing = false, onFailure?: (reason: string) => void) => {
+    if (active.current || !data) {
+      onFailure?.("有其他资料正在保存。请稍候重试。");
+      return false;
+    }
     active.current = true;
     setBusy(true);
     setStatus("Saving…");
@@ -107,7 +110,9 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
       setStatus(adapter ? message.replace(/(?:in|to) this browser/g,"for this WAK store") : message);
       return true;
     } catch (error) {
-      setStatus(`Save failed. ${error instanceof Error ? error.message : "Your inputs are still on screen."}`);
+      const reason = error instanceof Error ? error.message : "Your inputs are still on screen.";
+      setStatus(`Save failed. ${reason}`);
+      onFailure?.(reason);
       return false;
     } finally { active.current = false; setBusy(false); }
   }, [adapter, data]);
@@ -298,7 +303,8 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
         {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup", "Catalogue Products", "Catalogue Categories"].includes(tab) && !!suppliers.length && !suppliers.includes(supplier) && <p>请选择供应商。</p>}
         {(tab === "Catalogue Products" || tab === "Catalogue Categories") &&
           <CatalogueManagement key={tab} mode={tab === "Catalogue Products" ? "products" : "categories"}
-            data={data} store={storeId} commit={commit} busy={busy} shared={!!adapter} role={remote?.role} />}
+            data={data} store={storeId} commit={(next, message, onFailure) => commit(next, message, false, onFailure)}
+            busy={busy} shared={!!adapter} role={remote?.role} />}
         {tab === "Product Backup" && <ProductBackup data={data} busy={busy} commit={commit} />}
         {tab === "Full Backup" && <FullBackup data={data} onImport={adapter && !busy && remote?.role === "OWNER" && data.version === 0 ?
           value => commit(value, "Selected data imported. No costs posted.", true) : undefined} />}
