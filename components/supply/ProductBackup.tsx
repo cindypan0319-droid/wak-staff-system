@@ -24,10 +24,13 @@ export function ProductBackup({ data, busy, commit }: { data: Data; busy: boolea
     });
   }
 
-  function download() {
+  async function download() {
+    if (active.current) return;
+    active.current = true;
+    setWorking(true);
     setError("");
     try {
-      const { file, count } = createProductBackup(data);
+      const { file, count } = await createProductBackup(data);
       if (!count) { setMessage("No manual products or saved product details to back up yet."); return; }
       const url = URL.createObjectURL(file);
       const link = document.createElement("a");
@@ -39,6 +42,7 @@ export function ProductBackup({ data, busy, commit }: { data: Data; busy: boolea
       window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
       setMessage(`Backup prepared for ${count} products. Check your downloads.`);
     } catch (problem) { setError(problem instanceof Error ? problem.message : "Backup could not be prepared."); }
+    finally { active.current = false; setWorking(false); }
   }
   async function previewFile(file: File) {
     setIncoming(undefined); setReplace(new Set()); setError(""); setMessage("");

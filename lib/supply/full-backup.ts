@@ -1,4 +1,5 @@
 import type { Data } from "./model";
+import { resolveAttachment, type Attachment } from "./attachments.ts";
 import { assertWorkspaceManifest, packWorkspace, unpackWorkspace, type WorkspaceManifest } from "./workspace-wire.ts";
 
 const signature = new TextEncoder().encode("WAK-SUPPLY-1\n");
@@ -6,12 +7,12 @@ const maxManifest = 2 * 1024 * 1024;
 const maxBackup = 256 * 1024 * 1024 + maxManifest + 64;
 export async function createSupplyBackup(data: Data) {
   const files: Blob[] = [];
-  const byBlob = new WeakMap<Blob, WorkspaceManifest["assets"][number]>();
+  const byBlob = new WeakMap<Attachment, WorkspaceManifest["assets"][number]>();
   const manifest = await packWorkspace(data, async (blob, name) => {
     const existing = byBlob.get(blob);
     if (existing) return existing;
     const asset = { id: crypto.randomUUID(), name: name.slice(0, 240), type: blob.type, size: blob.size };
-    files.push(blob);
+    files.push(await resolveAttachment(blob));
     byBlob.set(blob, asset);
     return asset;
   });

@@ -1,5 +1,7 @@
+import type { Attachment } from "./attachments";
+
 export type Rotation = 0 | 90 | 180 | 270;
-export type Photo = { id: string; name: string; digest: string; image: Blob; thumb: Blob; rotation: Rotation };
+export type Photo = { id: string; name: string; digest: string; image: Attachment; thumb: Attachment; rotation: Rotation };
 export type PhotoIndex = Record<string, Photo[]>;
 export type ProductDetails = { alias: string; note: string; coverId?: string };
 export const PHOTO_LIMIT = 12;
