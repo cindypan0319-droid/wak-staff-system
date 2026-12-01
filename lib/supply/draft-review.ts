@@ -2,7 +2,9 @@ import { key, quantity, selectedLines, type Data, type Draft } from "./model.ts"
 import { requestedDeliveryIssue } from "./delivery.ts";
 
 export function draftSaveIssue(data: Data, store: string, supplier: string, draft: Draft, now = new Date()) {
-  if (selectedLines(data, store, supplier, draft).some(line => quantity(line.qty, line.step) === null)) return "请检查商品数量是否符合购买步长。";
+  const before = data.draft[key(store, supplier)];
+  if (selectedLines(data, store, supplier, draft).some(line => quantity(line.qty, line.step) === null &&
+    before?.lines[line.id]?.qty !== line.qty)) return "请检查商品数量是否符合购买步长。";
   return requestedDeliveryIssue(data.methods[key(supplier)], draft.requestedDelivery, now);
 }
 

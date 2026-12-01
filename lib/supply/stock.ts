@@ -1,6 +1,7 @@
 import type { Product } from "./catalog";
 import { addDays, daysBetween, melbourneDay, possibleDelivery, type SupplierProfile } from "./delivery.ts";
 import { canonical, decimal, decimalText, invoiceNumber, key, quantity, validDate, type Data, type Order } from "./model.ts";
+import { stepForProduct } from "./purchase-quantity.ts";
 
 export type StockItem = { store: string; productId: string; unit: string; pack: string };
 export type StockCount = StockItem & { id: string; date: string; qty: string; note: string; coverageFrom?: string };
@@ -140,13 +141,15 @@ export function suggestOrder(data: Data, item: StockItem, product: Product, orde
     return status?.remaining ? [{ date: order.expectedDelivery, remaining: status.remaining }] : [];
   });
   const pending = open.reduce((sum, row) => sum + row.remaining, 0n);
+  if (product.inactive) return { stock, pending, message: "商品已停用。仍可查看库存和收货记录，但不会推荐补货。" };
   if (stock.message || !stock.days || stock.use === undefined || stock.available === undefined) {
     return { stock, pending, message: stock.message ?? "More stock records are needed." };
   }
   const date = possibleDelivery(profile, now);
   if (!date) return { stock, pending, message: "Confirm delivery days, lead time and cutoff before estimating a reorder quantity." };
   const safety = decimal(settings?.safety ?? "", 3);
-  const cover = Number(settings?.coverDays), multiple = quantity(settings?.packMultiple || product.step, product.step);
+  const increment = stepForProduct(product);
+  const cover = Number(settings?.coverDays), multiple = quantity(settings?.packMultiple || increment, increment);
   const max = decimal(settings?.maxStock ?? "", 3), life = Number(settings?.shelfLife);
   if (safety === null || !Number.isInteger(cover) || cover < 1 || cover > 90 || !multiple ||
       (settings?.maxStock && max === null) || (settings?.shelfLife && (!Number.isInteger(life) || life < 1 || life > 365))) {

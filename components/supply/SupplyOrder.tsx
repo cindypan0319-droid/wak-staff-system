@@ -6,7 +6,7 @@ import { draftSaveIssue } from "../../lib/supply/draft-review";
 import { load } from "../../lib/supply/local-store";
 import { emailCopiesValid, emailFingerprint, insertEmailRequest, makeOrderEmail, missingEmailDetails, orderEmailItems, orderReference, templateAddressValid,
   type OrderEmailSnapshot } from "../../lib/supply/order-email";
-import { categories, purchaseCategoryLabels, categoryOrder, effectiveCategory, groupCategories, type ProductCategory, type ProductPreference } from "../../lib/supply/categories";
+import { categoryLabel, catalogueCategories, effectiveCategory, groupCategories, type ProductCategory, type ProductPreference } from "../../lib/supply/categories";
 import { compareProducts, purchaseFrequency, type ProductSort } from "../../lib/supply/frequency";
 import { uniqueOrders } from "../../lib/supply/stock";
 import { SupplierRules } from "./SupplierRules";
@@ -18,6 +18,7 @@ import { DeliveryCalendar } from "./DeliveryCalendar";
 import { ReferencePriceEditor } from "./ReferencePriceEditor";
 import type { ReferencePriceInput, ReferencePriceSource } from "../../lib/supply/reference-prices";
 import { purchaseUnitLabel } from "../../lib/supply/unit-label";
+import { stepForProduct } from "../../lib/supply/purchase-quantity";
 
 export type Commit = (next: Data, message: string) => Promise<boolean>;
 export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit, onEdit, onSaved, onStatus, shared, readVersion, role, onAdd, status,
@@ -43,7 +44,6 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const [draftQtyEdit, setDraftQtyEdit] = useState<{ id: string; text: string }>();
   const [narrow, setNarrow] = useState(false);
   const [draftOpen, setDraftOpen] = useState(false);
-  const [showInactive, setShowInactive] = useState(false);
   const [viewer, setViewer] = useState<Photo>();
   const scope = key(store, supplier);
   const methodKey = key(supplier);
@@ -66,10 +66,10 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const selected = selectedLines(data, store, supplier, draft);
   const totals = estimate(selected);
   const preferences = data.productPreferences;
-  const categoryFor = (p: Product) => effectiveCategory(p, preferences?.[p.id]);
+  const categoryFor = (p: Product) => effectiveCategory(p, preferences?.[p.id], data.productCategories);
+  const labelFor = (id: ProductCategory, english = false) => categoryLabel(id, data.productCategories, english);
   const allSupplierProducts = data.catalog.products.filter(p => p.supplier === supplier);
   const supplierProducts = allSupplierProducts.filter(p => !p.inactive);
-  const inactiveProducts = allSupplierProducts.filter(p => p.inactive).sort((a, b) => a.name.localeCompare(b.name));
   const editingProduct = allSupplierProducts.find(product => product.id === editor?.id);
   const priceProduct = allSupplierProducts.find(product => product.id === priceEdit?.productId);
   const canReviewPrices = !shared || role === "OWNER";
@@ -87,8 +87,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     .sort((a, b) => compareProducts(a, b, stats, "frequent")).slice(0, 6) : [];
   const frequentIds = new Set(frequent.map(product => product.id));
   const productGroups = groupCategories(products.filter(product => !frequentIds.has(product.id))
-    .sort((a, b) => compareProducts(a, b, stats, sort, preferences)), categoryFor);
-  const selectedGroups = groupCategories(selected.slice().sort((a, b) => compareProducts(a, b, stats, "name")), categoryFor);
+    .sort((a, b) => compareProducts(a, b, stats, sort, preferences)), categoryFor, data.productCategories);
+  const selectedGroups = groupCategories(selected.slice().sort((a, b) => compareProducts(a, b, stats, "name")), categoryFor, data.productCategories);
   const invalid = selected.some(p => !quantity(p.qty, p.step));
   const hasInactive = selected.some(p => p.inactive);
   const savedMethod = data.methods[methodKey];
@@ -154,7 +154,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const orderListText = () => {
     const heading = [`${supplier} — ${store}`, requestedDate && `Requested delivery date: ${requestedDate}`].filter(Boolean).join("\n");
     const blocks = selectedGroups.map(({ category, items }) => [
-      categories[category], ...items.map(p => [`${p.qty} ${p.unit ?? "[unit unconfirmed]"}`, p.code, p.name, p.pack, p.note].filter(Boolean).join(" · ")),
+      labelFor(category, true), ...items.map(p => [`${p.qty} ${p.unit ?? "[unit unconfirmed]"}`, p.code, p.name, p.pack, p.note].filter(Boolean).join(" · ")),
     ].join("\n"));
     return [heading, ...blocks, draft.note].filter(Boolean).join("\n\n");
   };
@@ -222,8 +222,9 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   function renderProduct(p: Product) {
     const line = draft.lines[p.id] ?? { qty: "", note: "" };
     const price = priceFor(data, store, p);
-    const qty = quantity(line.qty, p.step);
-    const step = decimal(p.step, 3) || 1000n;
+    const increment = stepForProduct(p);
+    const qty = quantity(line.qty, increment);
+    const step = decimal(increment, 3) || 1000n;
     const favorite = !!preferences?.[p.id]?.favorite;
     const info = data.productDetails?.[p.id];
     const photos = data.productPhotos?.[p.id] ?? [];
@@ -257,12 +258,12 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
           </details>
         </div>
         <div className={`${styles.stepper} ${styles.compactStepper}`}>
-          <button type="button" aria-label={`减少数量：${label}`} onClick={() => editLine(p.id, decimalText(qty && qty >= step ? qty - step : 0n, 3), line.note)}>−</button>
+          <button type="button" aria-label={`减少数量：${label}`} disabled={qty === null} onClick={() => editLine(p.id, decimalText(qty && qty >= step ? qty - step : 0n, 3), line.note)}>−</button>
           <input aria-label={`数量：${label}`} inputMode="decimal" value={line.qty} aria-invalid={qty === null} onChange={e => editLine(p.id, e.target.value, line.note)} placeholder="0" />
-          <button type="button" aria-label={`增加数量：${label}`} onClick={() => editLine(p.id, decimalText((qty ?? 0n) + step, 3), line.note)}>+</button>
+          <button type="button" aria-label={`增加数量：${label}`} disabled={qty === null} onClick={() => editLine(p.id, decimalText((qty ?? 0n) + step, 3), line.note)}>+</button>
         </div>
       </div>
-      {qty === null && <small className={`${styles.full} ${styles.error}`}>数量须为 {p.step} 的非负倍数。</small>}
+      {qty === null && <small className={`${styles.full} ${styles.error}`}>请核对原数量 {line.qty}；须手动改为 {increment} 的非负倍数，不会自动取整。</small>}
       {noteId === p.id && <label className={styles.full}>本次订单备注<input aria-label={`本次订单备注：${label}`} value={line.note}
         onChange={e => editLine(p.id, line.qty, e.target.value)} /></label>}
     </article>;
@@ -282,8 +283,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     {narrow && status && <p role="status" className={styles.status}>{status}</p>}
     {!selected.length && <p>还没有选商品。</p>}
     <fieldset className={styles.draftItems} disabled={busy}>
-      {selectedGroups.map(({ category, items }) => <section aria-label={purchaseCategoryLabels[category]} key={category}>
-        <h3>{purchaseCategoryLabels[category]}</h3>
+      {selectedGroups.map(({ category, items }) => <section aria-label={labelFor(category)} key={category}>
+        <h3>{labelFor(category)}</h3>
         {items.map(line => {
           const amount = lineSubtotal(line);
           const details = data.productDetails?.[line.id];
@@ -316,7 +317,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
               onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }}
               aria-invalid={quantity(line.qty, line.step) === null} />
             <small className={styles.draftLineTotal}>{amount !== null && line.price?.currency ? `${line.price.currency} ${money(amount)}` : "小计待确认"}</small>
-            {line.inactive && <small className={styles.error}>商品已停用，不能下单。</small>}
+            {line.inactive && <small className={styles.error}>商品已停用，数量保留。请移除或重新启用后下单。</small>}
+            {quantity(line.qty, line.step) === null && <small className={styles.error}>原数量 {line.qty} 已保留；请核对并手动改为 {line.step} 的倍数。</small>}
             <div className={styles.draftLineActions}>
               <button type="button" aria-expanded={noteId === openNoteId} onClick={() => setNoteId(noteId === openNoteId ? "" : openNoteId)}>{line.note ? "编辑备注" : "备注"}</button>
               <button type="button" aria-label={`从草稿移除：${label}`} onClick={() => {
@@ -339,7 +341,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
           <small> · {tax === "gross GST basis" ? "含 GST" : tax === "net GST basis" ? "未含 GST" : "GST 待确认"}</small></p>;
       })}
     </div>}
-    {totals.incomplete && <p className={styles.muted}>部分商品价格、单位、币种或 GST 待确认，合计不完整。</p>}
+    {totals.incomplete && <p className={styles.muted}>部分商品数量、价格、单位、币种或 GST 待确认，合计不完整。</p>}
     <fieldset disabled={busy} className={styles.draftFields}>
       <DeliveryCalendar value={requestedDate} profile={savedMethod} now={localTime} disabled={busy} onChange={date => {
         setLocalTime(new Date()); onEdit({ ...draft, requestedDelivery: date });
@@ -428,8 +430,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
           <input type="search" aria-label="搜索商品" value={query} placeholder="搜索商品名、别名、编码或备注" onChange={e => setQuery(e.target.value)} />
           <select aria-label="按分类筛选" value={activeCategory} onChange={e => setCategoryFilter(e.target.value as typeof categoryFilter)}>
             <option value="all">全部分类</option>
-            {categoryOrder.filter(category => availableCategories.has(category)).map(category =>
-              <option key={category} value={category}>{purchaseCategoryLabels[category]}</option>)}
+            {catalogueCategories(data.productCategories).filter(row => availableCategories.has(row.id)).map(row =>
+              <option key={row.id} value={row.id}>{row.label}</option>)}
           </select>
         </div>
         <div className={styles.filterRow}>
@@ -443,25 +445,16 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
                 {[30, 90, 180].map(days => <option value={days} key={days}>最近 {days} 天</option>)}
               </select></label>
               <label className={styles.check}><input type="checkbox" checked={favoritesOnly} onChange={e => setFavoritesOnly(e.target.checked)} /> 只看收藏</label>
-              {inactiveProducts.length > 0 && <label className={styles.check}>
-                <input type="checkbox" checked={showInactive} onChange={e => setShowInactive(e.target.checked)} /> 显示已停用商品
-              </label>}
             </div>
           </details>
         </div>
         <fieldset disabled={busy}>
           {!!frequent.length && <section className={styles.compactGroup} aria-label="常购商品"><h3>常购商品</h3>{frequent.map(renderProduct)}</section>}
           {productGroups.map(({ category, items }) => <details open key={category} className={styles.compactGroup}>
-            <summary>{purchaseCategoryLabels[category]} <small>· {items.length}</small></summary>
+            <summary>{labelFor(category)} <small>· {items.length}</small></summary>
             {items.map(renderProduct)}
           </details>)}
           {!products.length && <p className={styles.listEmpty}>没有符合条件的商品。</p>}
-          {showInactive && inactiveProducts.length > 0 && <section className={styles.compactGroup} aria-label="已停用商品">
-            <h3>已停用商品</h3>
-            {inactiveProducts.map(p => <div className={styles.inactiveRow} key={p.id}>
-              <span>{p.name}</span><button type="button" onClick={() => setEditor({ id: p.id })}>编辑或恢复</button>
-            </div>)}
-          </section>}
         </fieldset>
       </section>
       {!narrow && <aside className={`${styles.card} ${styles.desktopDraft}`} aria-label="采购草稿">
@@ -486,9 +479,9 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       <h3>{data.productDetails?.[viewedProduct.id]?.alias || viewedProduct.name}</h3>
       <p>{viewedProduct.name}</p>
       <p>商品编码：{viewedProduct.code || "未记录"}</p>
-      <p>分类：{purchaseCategoryLabels[categoryFor(viewedProduct)]}</p>
+      <p>分类：{labelFor(categoryFor(viewedProduct))}</p>
       <p>规格：{viewedProduct.pack || "待确认"} · 购买单位：{viewedProduct.unit || "待确认"}</p>
-      <p>购买数量步长：{viewedProduct.step}</p>
+      <p>每次加减数量：{stepForProduct(viewedProduct)} · {purchaseUnitLabel(viewedProduct.unit)}</p>
       <p>{priceDetail(priceFor(data, store, viewedProduct))}</p>
       {viewedProduct.issues.length > 0 && <ul>{viewedProduct.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>}
       {data.productDetails?.[viewedProduct.id]?.note && <p className={styles.productNote}>{data.productDetails[viewedProduct.id].note}</p>}

@@ -9,7 +9,9 @@ import { SupplyOrder } from "../../components/supply/SupplyOrder";
 import { InvoiceReview } from "../../components/supply/InvoiceReview";
 import { STORE, conflictingDrafts, restoreDraft, storeInventory, transferStore } from "../../lib/supply/stores";
 import { PurchaseHistory, StockPlanning } from "../../components/supply/StockPlanning";
-import { categories, effectiveCategory } from "../../lib/supply/categories";
+import { categoryLabel, effectiveCategory } from "../../lib/supply/categories";
+import { CatalogueManagement } from "../../components/supply/CatalogueManagement";
+import { stepForProduct } from "../../lib/supply/purchase-quantity";
 import { ProductBackup } from "../../components/supply/ProductBackup";
 import { CatalogueProductEditor } from "../../components/supply/CatalogueProductEditor";
 import { FullBackup } from "../../components/supply/FullBackup";
@@ -164,6 +166,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
     } finally { active.current = false; setBusy(false); }
   }
   const extraTabs = [
+    ["Catalogue Products", "商品管理"], ["Catalogue Categories", "管理分类"],
     ["Stock & Reorder", "库存与补货"],
     adapter ? ["Cost Reconciliation", "成本核对"] : ["Cost Preview", "成本预览"],
     ["Product Backup", "商品备份"], ["Full Backup", "完整备份"],
@@ -277,22 +280,25 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
               {incoming.products.filter(p => p.supplier === sheet.name).map(p => <div className={styles.line} key={p.id}>
                 <strong>{p.code} · {p.name}</strong>
                 <p>Excel row {p.source.join(", ")} · {p.unit ?? "Unit unconfirmed"} · {p.pack ?? "Pack unconfirmed"} · Original {p.base ?? "—"} · 2026 {p.revision ?? "—"} · GST {p.gst ?? "—"}</p>
-                <p>{categories[effectiveCategory(p, data.productPreferences?.[p.id])]} · {data.productPreferences?.[p.id]?.category ? "Manual" : "Suggested"}</p>
+                <p>{categoryLabel(effectiveCategory(p, data.productPreferences?.[p.id], data.productCategories), data.productCategories)} · {data.productPreferences?.[p.id]?.category ? "Manual" : "Suggested"}</p>
                 {!!p.issues.length && <small>{p.issues.join(" · ")}</small>}
               </div>)}
             </details>)}
           </>}
         </section>}
-        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && suppliers.length > 0 && <section className={styles.supplierSelect}>
+        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup", "Catalogue Products", "Catalogue Categories"].includes(tab) && suppliers.length > 0 && <section className={styles.supplierSelect}>
           <label>供应商<select aria-label="供应商" value={suppliers.includes(supplier) ? supplier : ""} onChange={event => setSupplier(event.target.value)} disabled={busy}>
             <option value="">选择供应商</option>{suppliers.map(name => <option key={name}>{name}</option>)}
           </select></label>
         </section>}
-        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && !suppliers.length && <section className={styles.card}>
+        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup", "Catalogue Products", "Catalogue Categories"].includes(tab) && !suppliers.length && <section className={styles.card}>
           <p>{adapter ? "还没有商品。可以添加商品，或请店主核对备份。" : "还没有商品。可以添加商品，或从 Excel 导入。"}</p>
           {tab === "Supply List" && <button type="button" disabled={busy} onClick={() => setAdding(true)}>＋添加商品</button>}
           <button type="button" onClick={() => selectTab(adapter ? "Full Backup" : "Import")}>打开导入预览</button></section>}
-        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup"].includes(tab) && !!suppliers.length && !suppliers.includes(supplier) && <p>请选择供应商。</p>}
+        {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup", "Catalogue Products", "Catalogue Categories"].includes(tab) && !!suppliers.length && !suppliers.includes(supplier) && <p>请选择供应商。</p>}
+        {(tab === "Catalogue Products" || tab === "Catalogue Categories") &&
+          <CatalogueManagement key={tab} mode={tab === "Catalogue Products" ? "products" : "categories"}
+            data={data} store={storeId} commit={commit} busy={busy} shared={!!adapter} role={remote?.role} />}
         {tab === "Product Backup" && <ProductBackup data={data} busy={busy} commit={commit} />}
         {tab === "Full Backup" && <FullBackup data={data} onImport={adapter && !busy && remote?.role === "OWNER" && data.version === 0 ?
           value => commit(value, "Selected data imported. No costs posted.", true) : undefined} />}
@@ -313,7 +319,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
           <StockPlanning key={scope} data={data} store={storeId} supplier={supplier} draft={draft} busy={busy} commit={commit} onStatus={setStatus}
             onApply={(id, qty) => {
               const product = data.catalog.products.find(p => p.id === id && p.supplier === supplier);
-              if (!product || !quantity(qty, product.step)) return;
+              if (!product || !quantity(qty, stepForProduct(product))) return;
               if (product.inactive) { setStatus("Reactivate this product before adding it to a draft."); return; }
               setDraftEdits(previous => {
                 const current = previous[scope] ?? data.draft[scope] ?? emptyDraft();
