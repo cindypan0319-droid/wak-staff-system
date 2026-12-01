@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { Product } from "../../lib/supply/catalog";
-import { decimal, decimalText, emptyDraft, estimate, key, lineSubtotal, money, priceFor, quantity, selectedLines, snapshot, validDate, type Data, type Draft } from "../../lib/supply/model";
-import { deliveryCutoffAt, minimumOrderBlocks, orderRuleMessages } from "../../lib/supply/delivery";
+import { decimal, decimalText, emptyDraft, estimate, key, lineSubtotal, money, priceFor, quantity, selectedLines, snapshot, type Data, type Draft } from "../../lib/supply/model";
+import { deliveryCutoffAt, minimumOrderBlocks, orderRuleMessages, requestedDeliveryIssue } from "../../lib/supply/delivery";
 import { draftSaveIssue } from "../../lib/supply/draft-review";
 import { load } from "../../lib/supply/local-store";
-import { emailFingerprint, makeOrderEmail, missingEmailDetails, orderReference, type OrderEmailSnapshot } from "../../lib/supply/order-email";
+import { emailCopiesValid, emailFingerprint, insertEmailRequest, makeOrderEmail, missingEmailDetails, orderEmailItems, orderReference, templateAddressValid,
+  type OrderEmailSnapshot } from "../../lib/supply/order-email";
 import { categories, purchaseCategoryLabels, categoryOrder, effectiveCategory, groupCategories, type ProductCategory, type ProductPreference } from "../../lib/supply/categories";
 import { compareProducts, purchaseFrequency, type ProductSort } from "../../lib/supply/frequency";
 import { uniqueOrders } from "../../lib/supply/stock";
@@ -13,13 +14,19 @@ import { LocalDialog, PhotoImage, PhotoViewer } from "./PhotoGallery";
 import type { Photo } from "../../lib/supply/photos";
 import styles from "../../styles/Supply.module.css";
 import { CatalogueProductEditor } from "./CatalogueProductEditor";
+import { DeliveryCalendar } from "./DeliveryCalendar";
+import { ReferencePriceEditor } from "./ReferencePriceEditor";
+import type { ReferencePriceInput, ReferencePriceSource } from "../../lib/supply/reference-prices";
+import { purchaseUnitLabel } from "../../lib/supply/unit-label";
 
 export type Commit = (next: Data, message: string) => Promise<boolean>;
-export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit, onEdit, onSaved, onStatus, shared, readVersion, role, onAdd, status }: {
+export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit, onEdit, onSaved, onStatus, shared, readVersion, role, onAdd, status,
+  draftSaving, draftFailure, onReviewPrices }: {
   data: Data; store: string; supplier: string; draft: Draft; dirty: boolean; busy: boolean;
   commit: Commit; onEdit: (value: Draft) => void; onSaved: () => void; onStatus: (message: string) => void;
   shared?: boolean; readVersion?: () => Promise<number>;
   role?: "OWNER" | "MANAGER"; onAdd: () => void; status: string;
+  draftSaving: boolean; draftFailure: string; onReviewPrices: (rows: ReferencePriceInput[], source: ReferencePriceSource, version: number) => Promise<void>;
 }) {
   const [query, setQuery] = useState("");
   const [only, setOnly] = useState(false);
@@ -28,6 +35,9 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const [sort, setSort] = useState<ProductSort>("frequent");
   const [period, setPeriod] = useState(90);
   const [editor, setEditor] = useState<{ id: string; photosFirst?: boolean }>();
+  const [priceEdit, setPriceEdit] = useState<{ productId?: string }>();
+  const [translationNotice, setTranslationNotice] = useState("");
+  const [specialPosition, setSpecialPosition] = useState<"items" | "end">(draft.specialRequest?.position ?? "items");
   const [detailsId, setDetailsId] = useState("");
   const [noteId, setNoteId] = useState("");
   const [draftQtyEdit, setDraftQtyEdit] = useState<{ id: string; text: string }>();
@@ -38,8 +48,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const scope = key(store, supplier);
   const methodKey = key(supplier);
   const [copied, setCopied] = useState("");
-  const [includePrices, setIncludePrices] = useState(false);
-  const [email, setEmail] = useState<{ key: string; value: OrderEmailSnapshot }>();
+  const [includePrices, setIncludePrices] = useState(!!draft.orderEmail?.value.includePrices);
+  const email = draft.orderEmail;
   const [emailCopy, setEmailCopy] = useState<{ field: "subject" | "body"; fingerprint: string }>();
   const [localTime, setLocalTime] = useState(() => new Date());
   useEffect(() => {
@@ -61,6 +71,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const supplierProducts = allSupplierProducts.filter(p => !p.inactive);
   const inactiveProducts = allSupplierProducts.filter(p => p.inactive).sort((a, b) => a.name.localeCompare(b.name));
   const editingProduct = allSupplierProducts.find(product => product.id === editor?.id);
+  const priceProduct = allSupplierProducts.find(product => product.id === priceEdit?.productId);
+  const canReviewPrices = !shared || role === "OWNER";
   const viewedProduct = allSupplierProducts.find(product => product.id === detailsId);
   const availableCategories = new Set(supplierProducts.map(categoryFor));
   const activeCategory = categoryFilter === "all" || availableCategories.has(categoryFilter) ? categoryFilter : "all";
@@ -83,8 +95,9 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const requestedDate = draft.requestedDelivery ?? "";
   const hints = orderRuleMessages(savedMethod, selected, requestedDate, localTime);
   const blocks = minimumOrderBlocks(savedMethod, selected, requestedDate, localTime, "zh");
+  const deliveryProblem = requestedDeliveryIssue(savedMethod, requestedDate, localTime);
   const unitMissing = selected.some(p => !p.unit || p.issues.includes("Purchase unit needs confirmation"));
-  const cannotOrder = !selected.length || invalid || hasInactive || unitMissing || !!blocks.length || (!!requestedDate && !validDate(requestedDate));
+  const cannotOrder = !selected.length || invalid || hasInactive || unitMissing || !!blocks.length || !!deliveryProblem;
   const cutoff = deliveryCutoffAt(savedMethod, requestedDate);
   const cutoffRemaining = cutoff ? cutoff.getTime() - localTime.getTime() : null;
   const cutoffNotice = cutoffRemaining === null ? null : cutoffRemaining <= 0 ? "所选送货日期已过截单时间，请联系供应商确认。" :
@@ -95,10 +108,15 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const emailStale = !!email && (email.key !== fingerprint || email.value.includePrices !== includePrices);
   const activeEmail = email && !cannotOrder && !emailStale ? email.value : undefined;
   const emailMissing = activeEmail ? missingEmailDetails(activeEmail, draft, savedMethod) : [];
+  const special = draft.specialRequest ?? { chinese: "", english: "" };
+  const specialNeedsReview = !!special.confirmedEnglish && (special.chinese.trim() !== (special.confirmedChinese ?? "") ||
+    special.english.trim() !== special.confirmedEnglish);
   async function verifyOrdering() {
     const current = readVersion ? data : await load();
     if ((readVersion ? await readVersion() : current.version) !== data.version) throw new Error("A different tab or device updated this workspace. Copy unsaved edits and reload before ordering.");
     if (currentFingerprint.current !== fingerprint) throw new Error("The draft changed. Review it before continuing.");
+    const deliveryIssue = requestedDeliveryIssue(current.methods[methodKey], requestedDate, new Date());
+    if (deliveryIssue) throw new Error(deliveryIssue);
     const blockers = minimumOrderBlocks(current.methods[methodKey], selectedLines(current, store, supplier, draft), requestedDate, new Date(), "zh");
     if (blockers.length) throw new Error(blockers.join(" "));
     if (cannotOrder) throw new Error("下单前请核对已选商品、购买单位、数量和送货日期。");
@@ -116,12 +134,12 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     try {
       await verifyOrdering();
       if (emailStale) throw new Error("Regenerate the order email before marking this order as placed.");
-      if (email && (!activeEmail?.subject.trim() || !activeEmail.body.trim())) throw new Error("Complete the email subject and body before marking this order as placed.");
+      if (!activeEmail?.subject.trim() || !activeEmail.body.trim() || specialNeedsReview) throw new Error("请先核对邮件主题、正文和英文特殊要求。");
       const placedAt = new Date();
-      const record = { ...snapshot(data, store, supplier, draft, crypto.randomUUID(), placedAt.toISOString()), email: activeEmail };
+      const record = { ...snapshot(data, store, supplier, draft, crypto.randomUUID(), placedAt.toISOString()),
+        email: { ...activeEmail, specialRequestChinese: special.chinese.trim() || undefined } };
       if (await commit({ ...data, orders: [record, ...data.orders], draft: { ...data.draft, [scope]: emptyDraft() } }, "已标记下单，采购快照已保存。")) {
         setLocalTime(placedAt);
-        setEmail(undefined);
         setEmailCopy(undefined);
         setCopied("");
         onSaved();
@@ -145,14 +163,13 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       await verifyOrdering();
       const reference = orderReference(draft.orderNumber, new Date(), () => crypto.randomUUID());
       const updated = { ...draft, orderNumber: reference };
-      if (reference !== draft.orderNumber) onEdit(updated);
-      setEmail({ key: emailFingerprint(updated, selected, savedMethod), value: makeOrderEmail(supplier, updated, selected, savedMethod, includePrices) });
+      onEdit({ ...updated, orderEmail: { key: emailFingerprint(updated, selected, savedMethod), value: makeOrderEmail(supplier, updated, selected, savedMethod, includePrices) } });
       setEmailCopy(undefined);
       onStatus("邮件预览已生成，尚未发送或下单。");
     } catch (error) { onStatus((error as Error).message); }
   }
   async function copyEmail(field: "subject" | "body") {
-    if (!activeEmail?.[field].trim()) return;
+    if (!activeEmail?.[field].trim() || specialNeedsReview) return;
     try { await verifyOrdering(); } catch (error) { onStatus((error as Error).message); return; }
     try {
       await navigator.clipboard.writeText(activeEmail[field]);
@@ -161,6 +178,43 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       setEmailCopy({ field, fingerprint });
       onStatus(`无法访问剪贴板，请手动复制${field === "subject" ? "主题" : "正文"}。`);
     }
+  }
+  function updateSpecial(fields: Partial<NonNullable<Draft["specialRequest"]>>) {
+    setTranslationNotice("");
+    onEdit({ ...draft, specialRequest: { ...special, ...fields } });
+  }
+  function editEmail(value: OrderEmailSnapshot) {
+    onEdit({ ...draft, orderEmail: { key: fingerprint, value } });
+  }
+  function confirmSpecial() {
+    if (!activeEmail || !special.english.trim()) return;
+    setTranslationNotice("");
+    try {
+      const english = special.english.trim();
+      const body = insertEmailRequest(activeEmail.body, orderEmailItems(selected, includePrices), english, special.confirmedEnglish, specialPosition);
+      const updated = { ...draft, specialRequest: { ...special, confirmedEnglish: english, confirmedChinese: special.chinese.trim(), position: specialPosition } };
+      onEdit({ ...updated, orderEmail: { key: emailFingerprint(updated, selected, savedMethod), value: { ...activeEmail, body } } });
+      setTranslationNotice("已把核对过的英文插入本次邮件，中文原文仍保留。");
+    } catch (error) { setTranslationNotice((error as Error).message); }
+  }
+  function removeSpecial() {
+    if (!activeEmail || !special.confirmedEnglish) return;
+    const english = special.confirmedEnglish;
+    const updated = { ...draft, specialRequest: { ...special, confirmedEnglish: undefined, confirmedChinese: undefined } };
+    onEdit({ ...updated, orderEmail: { key: emailFingerprint(updated, selected, savedMethod),
+      value: { ...activeEmail, body: activeEmail.body.replace("\n\n" + english, "") } } });
+    setTranslationNotice("已从本次邮件撤下英文，中文原文仍保留。");
+  }
+  async function openMail() {
+    if (!activeEmail || specialNeedsReview) return;
+    try {
+      await verifyOrdering();
+      if (!templateAddressValid(activeEmail.recipient) || (activeEmail.cc && !emailCopiesValid(activeEmail.cc)))
+        throw new Error("请先核对收件和抄送邮箱。");
+      const cc = activeEmail.cc?.split(/[,;]/).map(value => value.trim()).filter(Boolean).join(",");
+      const recipient = encodeURIComponent(activeEmail.recipient.trim()).replaceAll("%40", "@");
+      window.location.href = `mailto:${recipient}?subject=${encodeURIComponent(activeEmail.subject)}&body=${encodeURIComponent(activeEmail.body)}${cc ? "&cc=" + encodeURIComponent(cc) : ""}`;
+    } catch (error) { onStatus((error as Error).message); }
   }
   function savePreference(id: string, patch: ProductPreference) {
     void commit({ ...data, productPreferences: { ...preferences, [id]: { ...preferences?.[id], ...patch } } }, "商品收藏已更新。");
@@ -175,7 +229,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     const photos = data.productPhotos?.[p.id] ?? [];
     const cover = photos.find(photo => photo.id === info?.coverId) ?? photos[0];
     const label = info?.alias || p.name;
-    const unit = p.unit && !p.issues.includes("Purchase unit needs confirmation") ? p.unit : "单位待确认";
+    const unit = purchaseUnitLabel(p.unit && !p.issues.includes("Purchase unit needs confirmation") ? p.unit : null);
     return <article key={p.id} className={styles.compactProduct} aria-label={label} data-product-code={p.code}>
       {cover ? <button type="button" className={styles.compactPhoto} aria-label={`查看照片：${label}`} onClick={() => setViewer(cover)}>
         <PhotoImage photo={cover} />
@@ -184,7 +238,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       <div className={styles.compactInfo}>
         <strong>{label}</strong>
         {info?.alias && <small>{p.name}</small>}
-        <p>{[p.pack, unit].filter(Boolean).join(" · ")}<span className={styles.unitPrice}>{shortPrice(price)}</span></p>
+        {p.pack && <small>规格：{p.pack}</small>}
+        <p>购买：{unit}<span className={styles.unitPrice}>{shortPrice(price)}</span></p>
         {info?.note && <small className={styles.noteSummary}>{info.note}</small>}
       </div>
       <div className={styles.productControls}>
@@ -196,6 +251,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
             <div onClick={event => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; }}>
               <button type="button" onClick={() => setDetailsId(p.id)}>商品详情</button>
               <button type="button" onClick={() => setEditor({ id: p.id })}>编辑商品</button>
+              {canReviewPrices && <button type="button" onClick={() => setPriceEdit({ productId: p.id })}>编辑价格</button>}
               <button type="button" onClick={() => setNoteId(noteId === p.id ? "" : p.id)}>{line.note ? "编辑本次备注" : "添加本次备注"}</button>
             </div>
           </details>
@@ -213,13 +269,16 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   }
 
   const draftActions = <div className={styles.draftButtons}>
-    <button className={styles.primary} type="button" disabled={busy || !dirty} onClick={() => void saveDraft()}>保存草稿</button>
+    <button className={styles.primary} type="button" disabled={busy || !dirty} onClick={() => void saveDraft()}>{draftSaving ? "正在保存…" : "保存草稿"}</button>
     <button type="button" disabled={busy || cannotOrder} onClick={() => void generateEmail()}>{emailStale ? "重新生成邮件" : "生成订购邮件"}</button>
-    <button type="button" disabled={busy || cannotOrder || emailStale} onClick={() => void order()}>标记已下单</button>
+    {activeEmail?.subject.trim() && activeEmail.body.trim() && <button type="button" disabled={busy || cannotOrder || specialNeedsReview}
+      onClick={() => void order()}>已发送，标记下单</button>}
   </div>;
 
   const draftPanel = <>
-    <p className={styles.draftStatus}>{dirty ? "有未保存的修改" : data.draft[scope] ? "草稿已保存" : "尚未保存草稿"}</p>
+    <p className={styles.draftStatus} aria-live="polite">{draftSaving ? "正在自动保存…" : draftFailure && dirty ? "保存失败 · 修改仍在此处" :
+      dirty ? shared ? "有修改，等待自动保存" : "有未保存的修改" : data.draft[scope] ? "草稿已保存" : "尚未保存草稿"}</p>
+    {draftFailure && dirty && <p className={styles.ruleWarning} role="status">{draftFailure}</p>}
     {narrow && status && <p role="status" className={styles.status}>{status}</p>}
     {!selected.length && <p>还没有选商品。</p>}
     <fieldset className={styles.draftItems} disabled={busy}>
@@ -227,10 +286,22 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
         <h3>{purchaseCategoryLabels[category]}</h3>
         {items.map(line => {
           const amount = lineSubtotal(line);
-          const label = data.productDetails?.[line.id]?.alias || line.name;
+          const details = data.productDetails?.[line.id];
+          const label = details?.alias || line.name;
+          const photos = data.productPhotos?.[line.id] ?? [];
+          const cover = photos.find(photo => photo.id === details?.coverId) ?? photos[0];
           const openNoteId = `draft:${line.id}`;
           return <article className={styles.draftItem} key={line.id} data-draft-code={line.code}>
-            <div><strong>{label}</strong><small>{[line.pack, line.unit ?? "单位待确认"].filter(Boolean).join(" · ")}</small></div>
+            <div className={styles.draftProductInfo}>
+              {cover ? <button className={styles.compactPhoto} type="button" aria-label={`查看草稿商品照片：${label}`} onClick={() => setViewer(cover)}><PhotoImage photo={cover} /></button> :
+                <button className={styles.compactPhoto} type="button" aria-label={`添加草稿商品照片：${label}`} onClick={() => setEditor({ id: line.id, photosFirst: true })}>＋</button>}
+              <div>
+                {details?.alias && <strong>{details.alias}</strong>}
+                <span className={styles.draftOriginalName}>{line.name}</span>
+                {line.pack && <small>规格：{line.pack}</small>}
+                <small>购买：{purchaseUnitLabel(line.unit)}</small>
+              </div>
+            </div>
             <input aria-label={`草稿数量：${label}`} inputMode="decimal" value={draftQtyEdit?.id === line.id ? draftQtyEdit.text : line.qty}
               onChange={event => {
                 const text = event.target.value;
@@ -261,7 +332,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
         })}
       </section>)}
     </fieldset>
-    {!!totals.totals.size && <div className={styles.totals}><strong>预计总额</strong>
+    {!!totals.totals.size && <div className={styles.totals}><strong>{totals.incomplete ? "已知金额（合计不完整）" : "预计总额"}</strong>
       {[...totals.totals].map(([name, value]) => {
         const [currency, tax] = name.split(" · ");
         return <p key={name}>{currency === "Currency unconfirmed" ? "币种待确认" : currency} {money(value)}
@@ -270,7 +341,9 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     </div>}
     {totals.incomplete && <p className={styles.muted}>部分商品价格、单位、币种或 GST 待确认，合计不完整。</p>}
     <fieldset disabled={busy} className={styles.draftFields}>
-      <label>希望送货日期<input type="date" value={requestedDate} onChange={e => onEdit({ ...draft, requestedDelivery: e.target.value })} /></label>
+      <DeliveryCalendar value={requestedDate} profile={savedMethod} now={localTime} disabled={busy} onChange={date => {
+        setLocalTime(new Date()); onEdit({ ...draft, requestedDelivery: date });
+      }} />
       <label>整单备注<textarea aria-label="整单备注" rows={2} value={draft.note} onChange={e => onEdit({ ...draft, note: e.target.value })} /></label>
       <details><summary>订单号等选项</summary>
         <label>订单号（可选）<input value={draft.orderNumber} onChange={e => onEdit({ ...draft, orderNumber: e.target.value })} /></label>
@@ -282,10 +355,10 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       <ul>{hints.map(message => <li key={message}>{message}</li>)}</ul>
       <p>希望送货日期不代表已获供应商确认。</p>
     </details>}
-    {!!selected.length && (blocks.length > 0 || invalid || hasInactive || unitMissing || (!!requestedDate && !validDate(requestedDate))) &&
+    {!!selected.length && (blocks.length > 0 || invalid || hasInactive || unitMissing || !!deliveryProblem) &&
       <div role="status" className={styles.blockedOrder}><strong>暂不能下单</strong>
         <ul>{invalid && <li>请检查商品数量。</li>}{unitMissing && <li>请确认购买单位。</li>}{hasInactive && <li>请移除或恢复停用商品。</li>}
-          {!!requestedDate && !validDate(requestedDate) && <li>请填写有效的希望送货日期。</li>}
+          {deliveryProblem && <li>{deliveryProblem}请重新选择送货日期。</li>}
           {blocks.map(message => <li key={message}>{message}</li>)}</ul>
         <p>仍可继续编辑或保存草稿。</p>
       </div>}
@@ -294,11 +367,34 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     {activeEmail && <fieldset className={styles.emailPreview} disabled={busy}>
       <p>仅供预览，不会自动发送。实际下单后再标记已下单。</p>
       {!!emailMissing.length && <p>发送前请核对缺少的资料：{emailMissing.join("、")}。</p>}
-      <label>收件人<input type="email" value={activeEmail.recipient} onChange={e => setEmail({ key: fingerprint, value: { ...activeEmail, recipient: e.target.value } })} /></label>
-      <label>邮件主题<input value={activeEmail.subject} onChange={e => setEmail({ key: fingerprint, value: { ...activeEmail, subject: e.target.value } })} /></label>
-      <button type="button" disabled={!activeEmail.subject.trim()} onClick={() => void copyEmail("subject")}>复制主题</button>
-      <label>邮件正文<textarea aria-label="邮件正文" rows={10} value={activeEmail.body} onChange={e => setEmail({ key: fingerprint, value: { ...activeEmail, body: e.target.value } })} /></label>
-      <button type="button" disabled={!activeEmail.body.trim()} onClick={() => void copyEmail("body")}>复制正文</button>
+      <p>建议发件邮箱：{activeEmail.fromEmail || "未设置"}。网页不能指定实际发件账号，请发送前核对。</p>
+      <label>收件人<input type="email" maxLength={300} value={activeEmail.recipient} onChange={e => editEmail({ ...activeEmail, recipient: e.target.value })} /></label>
+      <label>抄送<input maxLength={300} value={activeEmail.cc || ""} onChange={e => editEmail({ ...activeEmail, cc: e.target.value })} /></label>
+      <details><summary>特殊要求（中文）</summary>
+        <label>中文原文<textarea aria-label="中文特殊要求" rows={3} maxLength={1500} value={special.chinese}
+          placeholder="例如：请下午两点后送货，如果缺货请先打电话，不要换品牌"
+          onChange={event => updateSpecial({ chinese: event.target.value })} /></label>
+        <button type="button" disabled={!special.chinese.trim()} onClick={() => setTranslationNotice("尚未配置翻译服务，原文没有发送或转换。请在下方手动填写英文。")}>转成英文</button>
+        <label>英文内容（请核对）<textarea aria-label="英文特殊要求" rows={3} maxLength={1500} value={special.english}
+          onChange={event => updateSpecial({ english: event.target.value })} /></label>
+        <label>插入位置<select aria-label="特殊要求插入位置" value={specialPosition} onChange={event => setSpecialPosition(event.target.value as "items" | "end")}>
+          <option value="items">商品清单后、感谢之前</option><option value="end">正文末尾</option>
+        </select></label>
+        <p className={styles.muted}>只有你确认的英文才会插入本次邮件，不会修改长期模板。</p>
+        {specialNeedsReview && <p className={styles.ruleWarning}>上次确认的英文与当前输入不同。请重新确认，或从本次邮件撤下。</p>}
+        <div className={styles.actions}>
+          <button type="button" disabled={!special.english.trim()} onClick={confirmSpecial}>确认并插入英文</button>
+          {special.confirmedEnglish && <button type="button" onClick={removeSpecial}>从邮件撤下英文</button>}
+        </div>
+        {translationNotice && <p role="status">{translationNotice}</p>}
+      </details>
+      <label>邮件主题<input maxLength={500} value={activeEmail.subject} onChange={e => editEmail({ ...activeEmail, subject: e.target.value })} /></label>
+      <button type="button" disabled={!activeEmail.subject.trim() || specialNeedsReview} onClick={() => void copyEmail("subject")}>复制主题</button>
+      <label>邮件正文<textarea aria-label="邮件正文" rows={10} maxLength={60000} value={activeEmail.body} onChange={e => editEmail({ ...activeEmail, body: e.target.value })} /></label>
+      <div className={styles.actions}>
+        <button type="button" disabled={!activeEmail.body.trim() || specialNeedsReview} onClick={() => void copyEmail("body")}>复制正文</button>
+        <button type="button" disabled={!activeEmail.recipient.trim() || !activeEmail.body.trim() || specialNeedsReview} onClick={() => void openMail()}>打开邮件客户端</button>
+      </div>
       {emailCopy?.fingerprint === fingerprint && <p>请从上面的{emailCopy.field === "subject" ? "主题" : "正文"}框手动复制。</p>}
     </fieldset>}
     <details className={styles.orderHelp}><summary>复制清单与其他下单方式</summary>
@@ -315,13 +411,16 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   </>;
 
   return <>
-    <SupplierRules saved={savedMethod} products={allSupplierProducts} busy={busy} shared={shared} onSave={profile =>
+    <SupplierRules supplier={supplier} saved={savedMethod} products={allSupplierProducts} busy={busy} shared={shared} onSave={profile =>
       commit({ ...data, methods: { ...data.methods, [methodKey]: profile } }, "供应商资料已保存。")} />
     <div className={styles.orderWorkspace}>
       <section className={`${styles.card} ${styles.catalogue}`} aria-label="商品清单">
         <div className={styles.catalogueHeading}>
           <h2>商品清单</h2>
-          <button type="button" className={styles.secondarySmall} disabled={busy} onClick={onAdd}>＋添加商品</button>
+          <div className={styles.catalogueActions}>
+            {canReviewPrices && <button type="button" className={styles.secondarySmall} disabled={busy} onClick={() => setPriceEdit({})}>批量更新价格</button>}
+            <button type="button" className={styles.secondarySmall} disabled={busy} onClick={onAdd}>＋添加商品</button>
+          </div>
         </div>
         <div className={styles.findProducts}>
           <input type="search" aria-label="搜索商品" value={query} placeholder="搜索商品名、别名、编码或备注" onChange={e => setQuery(e.target.value)} />
@@ -377,6 +476,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       <div className={styles.sheetFooter}>{draftActions}</div>
     </LocalDialog>}
     {viewer && <PhotoViewer photo={viewer} onClose={() => setViewer(undefined)} />}
+    {canReviewPrices && priceEdit && (!priceEdit.productId || priceProduct) && <ReferencePriceEditor key={priceEdit.productId ?? "batch"}
+      data={data} store={store} supplier={supplier} product={priceProduct} busy={busy} onClose={() => setPriceEdit(undefined)} onApprove={onReviewPrices} />}
     {editingProduct && <CatalogueProductEditor key={editingProduct.id} data={data} store={store} supplier={supplier} product={editingProduct}
       busy={busy} commit={commit} role={role} shared={shared} photosFirst={editor?.photosFirst} onClose={() => setEditor(undefined)} />}
     {viewedProduct && <LocalDialog title="商品详情" closeLabel="关闭" onClose={() => setDetailsId("")}>
@@ -392,6 +493,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       <p>最近下单：{stats.get(viewedProduct.id)?.lastDate || "暂无记录"}</p>
       <p>近 {period} 天下单：{stats.get(viewedProduct.id)?.count ?? 0} 次</p>
       <button type="button" onClick={() => { setDetailsId(""); setEditor({ id: viewedProduct.id }); }}>编辑商品</button>
+      {canReviewPrices && <button type="button" onClick={() => { setDetailsId(""); setPriceEdit({ productId: viewedProduct.id }); }}>编辑价格</button>}
     </LocalDialog>}
   </>;
 }

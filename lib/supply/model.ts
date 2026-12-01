@@ -5,7 +5,9 @@ import { effectiveCategory, type ProductCategory, type ProductPreference } from 
 import type { PhotoIndex, ProductDetails } from "./photos";
 import { invoiceOrderReviewError } from "./invoice-orders.ts";
 
-export type Draft = { note: string; orderNumber: string; requestedDelivery?: string; lines: Record<string, { qty: string; note: string }> };
+export type Draft = { note: string; orderNumber: string; requestedDelivery?: string; lines: Record<string, { qty: string; note: string }>;
+  specialRequest?: { chinese: string; english: string; confirmedEnglish?: string; confirmedChinese?: string; position?: "items" | "end" };
+  orderEmail?: { key: string; value: import("./order-email").OrderEmailSnapshot } };
 export type Order = { id: string; store: string; supplier: string; at: string; number: string; note: string;
   lines: (ReturnType<typeof selectedLines>[number] & { categoryAtOrder?: ProductCategory })[];
   requestedDelivery?: string; supplierRules?: SupplierProfile;
@@ -50,6 +52,7 @@ export type Data = {
   productDetails?: Record<string, ProductDetails>;
   productPhotos?: PhotoIndex;
   invoicePhotos?: PhotoIndex;
+  referencePriceHistory?: import("./reference-prices").ReferencePriceHistory[];
 };
 export const emptyData = (): Data => ({
   version: 0, catalog: { products: [], sheets: [] }, draft: {}, orders: [], methods: {},
@@ -79,7 +82,7 @@ export function quantity(value: string, step: string) {
   const amount = decimal(value, 3), increment = decimal(step, 3);
   return amount !== null && increment && amount % increment === 0n ? amount : null;
 }
-export function priceFor(data: Data, store: string, product: Product) {
+export function priceFor(data: Data, store: string, product: Product): Price | null {
   return data.prices[key(store, product.id)] ?? product.price;
 }
 export function mergeCatalog(previous: Catalog, incoming: Catalog): Catalog {

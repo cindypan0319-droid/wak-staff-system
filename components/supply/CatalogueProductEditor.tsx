@@ -15,7 +15,7 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
   const currentPrice = product ? priceFor(data, store, product) : null;
   const audited = !!product && data.history.some(record => record.productId === product.id && record.store === store);
   const restrictedPrice = !!product && role === "MANAGER";
-  const lockExistingPrice = audited || restrictedPrice;
+  const lockExistingPrice = audited || restrictedPrice || (!!product && !!shared);
   const [initialInput] = useState<ProductInput>(() => ({
     id: product?.id ?? crypto.randomUUID(), supplier: product?.supplier ?? supplier,
     code: product?.code ?? "", name: product?.name ?? "", pack: product?.pack ?? "", unit: product?.unit ?? "",
@@ -55,7 +55,7 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
         {categoryOrder.map(value => <option value={value} key={value}>{purchaseCategoryLabels[value]}</option>)}
       </select></label>
       <label>规格<input maxLength={160} value={input.pack} onChange={event => change({ pack: event.target.value })} /></label>
-      <label>购买单位<input maxLength={40} value={input.unit} placeholder="例如 BAG、CTN 或 KG" onChange={event => change({ unit: event.target.value })} /></label>
+      <label>购买单位<input maxLength={40} value={input.unit} disabled={!!shared && !!currentPrice} placeholder="例如 BAG、CTN 或 KG" onChange={event => change({ unit: event.target.value })} /></label>
       <label>购买数量步长<input inputMode="decimal" value={input.step} onChange={event => change({ step: event.target.value })} /></label>
       <label>参考单价<input inputMode="decimal" disabled={lockExistingPrice} placeholder="留空为未知" value={input.amount} onChange={event => change({ amount: event.target.value })} /></label>
       <label>币种<input maxLength={3} disabled={lockExistingPrice} placeholder="例如 AUD" value={input.currency} onChange={event => change({ currency: event.target.value })} /></label>
@@ -64,7 +64,8 @@ export function CatalogueProductEditor({ data, store, supplier, product, busy, c
       </select></label>
       <label>价格生效日期（可选）<input type="date" disabled={lockExistingPrice} value={input.effective} onChange={event => change({ effective: event.target.value })} /></label>
     </div>
-    {audited ? <p>当前价格来自已审核发票，请在发票审核中调整。</p> : restrictedPrice && <p>现有商品的参考价格仅店主可修改。</p>}
+    {restrictedPrice ? <p>现有商品的参考价格仅店主可修改。</p> : shared && product ? <p>现有参考价及其单位请通过「编辑价格」审核并保留历史。</p> :
+      audited && <p>当前价格来自已审核发票，请在发票审核中调整。</p>}
     {product && <label className={styles.check}><input type="checkbox" checked={input.inactive} onChange={event => change({ inactive: event.target.checked })} /> 停用商品</label>}
     {duplicate?.type === "code" && <p role="alert">This supplier already has SKU {duplicate.product.code}: {duplicate.product.name}.</p>}
     {duplicate?.type === "possible" && <>

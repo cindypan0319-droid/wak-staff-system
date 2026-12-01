@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
-import { action, catalogue as catalogueFor, editProduct, editSupplier, field, go, note, openDetails, product } from "./supply-test-ui.mjs";
+import { action, catalogue as catalogueFor, chooseDelivery, deliveryButton, editProduct, editSupplier, field, go, note, openDetails, product } from "./supply-test-ui.mjs";
 const origin = process.env.WAK_SUPPLY_PREVIEW_ORIGIN || "http://127.0.0.1:3010";
 
 function pdf(text) {
@@ -62,7 +62,7 @@ function pdf(text) {
     assert.equal(await label("Quantity ANT039").getAttribute("aria-invalid"), "true");
     await label("Quantity ANT039").fill("2");
     await (await note(page, "ANT039")).fill("Synthetic note");
-    await label("Requested delivery date").fill("2026-12-01");
+    await chooseDelivery(page, "2026-12-01");
     await label("Search products").fill("unmatched search");
     assert.equal(await label("Draft quantity ANT039").inputValue(), "2");
     await label("Draft quantity ANT039").fill("3");
@@ -118,7 +118,7 @@ function pdf(text) {
     await seen("Old test draft");
     assert.equal(await label("Quantity ANT039").inputValue(), "2");
     assert.equal(await (await note(page, "ANT039")).inputValue(), "Synthetic note");
-    assert.equal(await label("Requested delivery date").inputValue(), "2026-12-01");
+    assert.match(await deliveryButton(page).getAttribute("aria-label"), /2026-12-01/);
     await editSupplier(page);
     await page.getByRole("combobox", { name: "Delivery schedule", exact: true }).selectOption("weekly");
     await page.getByRole("checkbox", { name: "Tue", exact: true }).check();
@@ -147,28 +147,33 @@ function pdf(text) {
     await seen("整单最少 5 BAG，当前 2，还差 3");
     await seen("无法核验最低金额");
     await openDetails(page, /^复制清单与其他下单方式$/);
-    for (const action of ["Copy list", "Open supplier website ↗", "Mark as ordered", "生成订购邮件 / Generate order email"]) {
+    assert.equal(await button("Mark as ordered").count(), 0);
+    for (const action of ["Copy list", "Open supplier website ↗", "生成订购邮件 / Generate order email"]) {
       assert.equal(await button(action).isDisabled(), true);
     }
+    await chooseDelivery(page, "2026-12-08");
     await label("Order note").fill("Synthetic order note");
     await button("Save draft").click();
     await seen("草稿已保存。");
     await editSupplier(page);
     await label("Minimum order (AUD)").fill("");
     await label("Minimum quantity").fill("");
-    await openDetails(page.locator("form").filter({ has: label("Minimum order (AUD)") }), /^订购邮件模板$/);
-    await label("Email recipient").fill("orders@example.test");
-    await label("Default subject").fill("Demo PO {reference} — {supplier}");
-    await label("Delivery address").fill("Demo delivery address");
     await button("Save supplier profile").click();
     await seen("供应商资料已保存。");
+    await openDetails(page, /^订购邮件模板$/);
+    await button("编辑邮件模板").click();
+    await label("收件邮箱").fill("orders@example.test");
+    await label("默认主题").fill("Demo PO {reference} — {supplier}");
+    await label("送货地址").fill("Demo delivery address");
+    await button("保存邮件模板").click();
+    await seen("订购邮件模板已保存。");
     await page.reload();
     await label("Search products").fill("not visible in catalogue");
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await openDetails(page, /^复制清单与其他下单方式$/);
     await button("Copy list").click();
     await seen("采购清单已复制。");
-    assert.match(await page.evaluate(() => navigator.clipboard.readText()), /Requested delivery date: 2026-12-01/);
+    assert.match(await page.evaluate(() => navigator.clipboard.readText()), /Requested delivery date: 2026-12-08/);
     await button("生成订购邮件 / Generate order email").click();
     await seen("邮件预览已生成");
     await openDetails(page, /^订单号等选项$/);
@@ -180,7 +185,7 @@ function pdf(text) {
     assert.doesNotMatch(await label("Order email body").inputValue(), /15\.5|Reference only/);
     await label("Order note").fill("Changed after draft");
     await seen("请重新生成邮件");
-    assert.equal(await button("Mark as ordered").isDisabled(), true);
+    assert.equal(await button("Mark as ordered").count(), 0);
     await button("Regenerate order email").click();
     await label("Order email subject").fill("Edited email subject for " + emailRef);
     await button("复制主题 / Copy subject").click();
@@ -284,11 +289,12 @@ function pdf(text) {
     await label("Minimum order (AUD)").fill("200");
     await button("Save supplier profile").click();
     await seen("还差 132.00");
-    assert.equal(await button("Mark as ordered").isDisabled(), true);
+    assert.equal(await button("Mark as ordered").count(), 0);
     await editSupplier(page);
     await label("Minimum order (AUD)").fill("");
     await button("Save supplier profile").click();
     await seen("供应商资料已保存。");
+    await button("生成订购邮件 / Generate order email").click();
     await button("Mark as ordered").click();
     await seen("采购快照已保存");
     await go(page, "Purchase History");
@@ -375,6 +381,7 @@ function pdf(text) {
     await label("Quantity BAC002").fill("100");
     await openDetails(page, /^订单号等选项$/);
     await label("Order number (optional)").fill("FREQUENCY-1");
+    await button("生成订购邮件 / Generate order email").click();
     await button("Mark as ordered").click();
     await seen("采购快照已保存");
     await label("Search products").fill("");

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { draftsBeforeLeaving } from "../lib/supply/draft-review.ts";
+import { draftSaveIssue, draftsBeforeLeaving } from "../lib/supply/draft-review.ts";
 import { test } from "node:test";
 import { emptyData, emptyDraft, key, quantity, estimate, snapshot, approveCost, comparePrice, duplicateCosts, matchProduct, mergeCatalog, totalCost } from "../lib/supply/model.ts";
 import { readCatalog } from "../lib/supply/catalog.ts";
-import { deliveryCheck, minimumOrderBlocks, orderRuleMessages, possibleDelivery } from "../lib/supply/delivery.ts";
-import { emailFingerprint, makeOrderEmail } from "../lib/supply/order-email.ts";
+import { deliveryCheck, deliveryCutoffAt, minimumOrderBlocks, orderRuleMessages, possibleDelivery, requestedDeliveryIssue } from "../lib/supply/delivery.ts";
+import { emailFingerprint, insertEmailRequest, makeOrderEmail, orderEmailItems, sampleOrderEmail } from "../lib/supply/order-email.ts";
+import { referenceCandidates, updateReferencePrices } from "../lib/supply/reference-prices.ts";
+import { parsePriceText, readPriceTable } from "../lib/supply/price-list.ts";
+import { purchaseUnitLabel } from "../lib/supply/unit-label.ts";
+import { prepareWorkspaceWrite } from "../lib/supply/store-validation.ts";
 import { invoiceOrderCandidates, invoiceOrderDiff, invoiceOrderReviewError } from "../lib/supply/invoice-orders.ts";
 import { mockInvoiceOcr, recognizePdfText } from "../lib/supply/recognition.ts";
 import { conflictingDrafts, restoreDraft, storeInventory, transferStore } from "../lib/supply/stores.ts";
@@ -32,16 +36,100 @@ test("save before leaving keeps existing drafts, saves all edited suppliers, and
   data.draft[existingScope] = { ...emptyDraft(), note: "Keep this" };
   const first = { ...emptyDraft(), lines: { [fish.id]: { qty: "1.5", note: "Keep note" } }, requestedDelivery: "2026-12-03" };
   const second = { ...emptyDraft(), lines: { [other.id]: { qty: "4", note: "" } } };
-  const merged = draftsBeforeLeaving(data, store, { [fishScope]: first, [otherScope]: second });
+  const now = new Date("2026-12-01T01:00:00Z");
+  const merged = draftsBeforeLeaving(data, store, { [fishScope]: first, [otherScope]: second }, now);
   assert.equal(merged.draft[fishScope], first);
   assert.equal(merged.draft[otherScope], second);
   assert.equal(merged.draft[existingScope], data.draft[existingScope]);
   assert.throws(() => draftsBeforeLeaving(data, store, {
     [fishScope]: first, [otherScope]: { ...second, lines: { [other.id]: { qty: "2.5", note: "" } } },
-  }), /Second supplier/);
+  }, now), /Second supplier/);
   assert.throws(() => draftsBeforeLeaving(data, store, { [fishScope]: { ...first, requestedDelivery: "2026-02-31" } }), /送货日期/);
   assert.throws(() => draftsBeforeLeaving(data, store, { [key("OTHER", fish.supplier)]: first }), /门店/);
   assert.deepEqual(Object.keys(data.draft), [existingScope]);
+});
+
+test("midnight before delivery means all of the previous Melbourne day in both daylight and standard time", () => {
+  const cutoff = { mode: "day_before_end", daysBefore: "1", weekday: 1, time: "14:00" };
+  const profile = { url: "", note: "", cadence: "weekly", days: [5], lead: "1", dayType: "calendar", cutoff };
+  for (const [friday, utc] of [["2026-12-04", "2026-12-03T13:00:00.000Z"], ["2026-06-12", "2026-06-11T14:00:00.000Z"]]) {
+    const boundary = new Date(utc);
+    assert.equal(deliveryCutoffAt(profile, friday).toISOString(), utc);
+    assert.equal(requestedDeliveryIssue(profile, friday, new Date(boundary.getTime() - 60_000)), null);
+    assert.match(requestedDeliveryIssue(profile, friday, boundary), /已过截单.*00:00/);
+  }
+  const thursday = new Date("2026-12-03T12:59:00Z");
+  assert.match(requestedDeliveryIssue(profile, "2026-12-03", thursday), /不送货/);
+  assert.match(requestedDeliveryIssue(undefined, "2026-12-02", thursday), /已过去/);
+  assert.equal(requestedDeliveryIssue(undefined, "2026-12-04", thursday), null);
+  assert.equal(deliveryCheck(undefined, "2026-12-04", thursday).known, false);
+  assert.equal(deliveryCutoffAt({ ...profile, cutoff: { ...cutoff, mode: "relative", time: "00:00" } }, "2026-12-04").toISOString(),
+    "2026-12-02T13:00:00.000Z", "legacy rules are not reinterpreted");
+});
+
+test("drafts with missing prices save independently of thresholds, but past or missed dates are rejected on the server", () => {
+  const data = emptyData(), store = "MOOROOLBARK", now = new Date("2026-12-04T02:00:00Z");
+  const product = validateManualProduct(manualInput);
+  data.catalog.products = [product];
+  data.methods[key(product.supplier)] = { url: "", note: "", minimum: "200", amountBasis: "net", cadence: "weekly", days: [5] };
+  const scope = key(store, product.supplier);
+  const draft = { ...emptyDraft(), lines: { [product.id]: { qty: "1", note: "" } } };
+  assert.equal(draftSaveIssue(data, store, product.supplier, draft, now), null);
+  const manifest = (drafts = {}) => ({ state: { ...data, draft: drafts }, assets: [] });
+  assert.doesNotThrow(() => prepareWorkspaceWrite(manifest(), manifest({ [scope]: draft }), "MANAGER", "id", false, now.toISOString(), store));
+  const past = { ...draft, requestedDelivery: "2026-12-03" };
+  assert.throws(() => prepareWorkspaceWrite(manifest(), manifest({ [scope]: past }), "MANAGER", "id", false, now.toISOString(), store), /已过去/);
+  assert.doesNotThrow(() => prepareWorkspaceWrite(manifest({ [scope]: past }), manifest({ [scope]: past }), "MANAGER", "id", false, now.toISOString(), store),
+    "an old unedited draft is preserved and doesn't block unrelated changes");
+});
+
+test("reference prices are keyed by supplier and SKU; blank, repeated and older changes cannot replace prices or snapshots", () => {
+  const data = emptyData(), store = "MOOROOLBARK", now = new Date("2026-12-01T00:00:00Z");
+  const product = validateManualProduct({ ...manualInput, amount: "10", effective: "2026-11-01" });
+  const sameCode = { ...product, id: "other", supplier: "Second supplier" };
+  data.catalog.products = [product, sameCode];
+  data.orders = [snapshot(data, store, product.supplier, { ...emptyDraft(), lines: { [product.id]: { qty: "1", note: "" } } }, "order", now.toISOString())];
+  assert.deepEqual(referenceCandidates(data.catalog.products, product.supplier, product.code, "").candidates, [product]);
+  assert.equal(referenceCandidates(data.catalog.products, product.supplier, "", product.name).exact, false);
+  assert.equal(referenceCandidates([...data.catalog.products, { ...product, id: "duplicate" }], product.supplier, product.code, "").exact, false);
+  const result = readPriceTable(parsePriceText("商品编码,商品名称,单价,购买单位,币种,GST 口径,生效日期\nMAN-01,\"Sauce, large\",12.50,BTL,AUD,未含GST,2026-11-10\nSECOND,Blank,,BOX,AUD,net,2026-11-10"), "CSV", product.supplier);
+  assert.equal(result[0].name, "Sauce, large");
+  assert.equal(result[1].amount, "");
+  const request = { ...result[0], productId: product.id, basis: "net" };
+  const apply = (rows, previous = data) => updateReferencePrices(previous, store, rows, { kind: "list", label: "manual.csv" }, "owner-id", now);
+  assert.throws(() => apply([{ ...request, amount: "" }]), /空白/);
+  assert.throws(() => apply([{ ...request, amount: "0" }]), /大于零/);
+  assert.throws(() => apply([{ ...request, effective: "2026-10-01" }]), /早于/);
+  assert.throws(() => apply([request, request]), /不重复/);
+  const next = { ...data, ...apply([request]) };
+  assert.equal(next.prices[key(store, product.id)].amount, "12.50");
+  assert.equal(next.referencePriceHistory[0].reviewer, "owner-id");
+  assert.equal(next.referencePriceHistory[0].source.label, "manual.csv");
+  assert.equal(next.orders[0].lines[0].price.amount, "10");
+  assert.throws(() => apply([request], next), /没有需要更新/);
+});
+
+test("example email is non-ordering; actual mail retains original names and inserts only confirmed text", () => {
+  const profile = { url: "", note: "", minimum: "999", orderEmail: { fromEmail: "example@example.test", cc: "sample@example.test",
+    subject: "Order {reference}", body: "For {deliveryDate}", thanks: "Many thanks.", itemsPosition: "before_details" } };
+  const sample = sampleOrderEmail("Example", profile);
+  assert.match(sample.subject, /EXAMPLE-ONLY/);
+  assert.match(sample.body, /\[EXAMPLE\]/);
+  assert.doesNotMatch(sample.body, /Reference only/);
+  const product = validateManualProduct(manualInput);
+  const lines = [{ ...product, qty: "2", note: "No substitutes" }];
+  const draft = { ...emptyDraft(), orderNumber: "real", specialRequest: { chinese: "不要换品牌", english: "Do not substitute the brand." } };
+  const mail = makeOrderEmail("Example", draft, lines, profile, false);
+  assert.match(mail.body, /Teriyaki sauce.*750 mL.*2 BTL.*No substitutes/);
+  assert.doesNotMatch(mail.body, /Do not substitute the brand/);
+  const inserted = insertEmailRequest(mail.body, orderEmailItems(lines, false), draft.specialRequest.english, undefined, "items");
+  assert.ok(inserted.indexOf("Teriyaki sauce") < inserted.indexOf("Do not substitute the brand") && inserted.indexOf("Do not substitute the brand") < inserted.indexOf("Many thanks."));
+  assert.equal(purchaseUnitLabel("BTL"), "BTL（瓶）");
+  assert.equal(purchaseUnitLabel("JAR"), "JAR（罐）");
+  assert.equal(purchaseUnitLabel("BKT"), "BKT（桶）");
+  assert.equal(purchaseUnitLabel("CTN"), "CTN（箱）");
+  assert.equal(purchaseUnitLabel("BAG"), "BAG（袋）");
+  assert.equal(purchaseUnitLabel("CRATE 2"), "CRATE 2");
 });
 
 test("manual catalogue validates prices, rate terms and supplier-scoped duplicates", () => {

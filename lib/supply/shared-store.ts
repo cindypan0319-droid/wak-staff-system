@@ -1,6 +1,7 @@
 import { supabase } from "../supabaseClient";
 import type { InvoiceLink, SupplySnapshot } from "../server/supplyAccess";
 import type { Data } from "./model";
+import type { ReferencePriceInput, ReferencePriceSource } from "./reference-prices";
 import { assertWorkspaceManifest, FILE_PART_BYTES, packWorkspace, unpackWorkspace, type Asset } from "./workspace-wire";
 
 export function sharedSupplyStore(userId: string) {
@@ -65,6 +66,8 @@ export function sharedSupplyStore(userId: string) {
     version: async () => (await request("GET", undefined, true)).version,
     link: async (documentId: string, version: number, reason: string) =>
       hydrate(await request("POST", { documentId, version, reason, confirmed: true })),
+    reviewPrices: async (rows: ReferencePriceInput[], source: ReferencePriceSource, version: number) =>
+      hydrate(await request("POST", { operation: "reference-prices", rows, source, version, confirmed: true })),
     async save(data: Data, importing = false) {
       const current = await request("GET");
       if (current.version !== data.version || (importing && (current.version !== 0 || current.role !== "OWNER"))) {

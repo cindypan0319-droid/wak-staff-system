@@ -1,5 +1,5 @@
-import { approveCost, canonical, comparePrice, decimal, emptyDraft, invoiceNumber, key, matchProduct, selectedLines, snapshot, validDate, type Data, type Order } from "./model.ts";
-import { minimumOrderBlocks } from "./delivery.ts";
+import { approveCost, canonical, comparePrice, decimal, emptyDraft, invoiceNumber, key, matchProduct, priceFor, selectedLines, snapshot, validDate, type Data, type Order } from "./model.ts";
+import { minimumOrderBlocks, requestedDeliveryIssue } from "./delivery.ts";
 import { invoiceOrderReviewError } from "./invoice-orders.ts";
 import type { WorkspaceManifest, WorkspaceWire } from "./workspace-wire.ts";
 import { object, shortText } from "./workspace-wire.ts";
@@ -104,11 +104,12 @@ export function prepareWorkspaceWrite(previous: WorkspaceManifest, incoming: Wor
   if (importing) {
     if (role !== "OWNER" || before.version !== 0) fail("An initial reviewed import is Owner-only and requires an empty set of procurement records for this store.");
     if (next.invoices.length || next.legacy.length || next.history.length || Object.keys(next.prices).length ||
-        next.counts?.length || next.receipts?.length || next.adjustments?.length) {
+        next.counts?.length || next.receipts?.length || next.adjustments?.length || next.referencePriceHistory?.length) {
       fail("Invoices, approved costs, reviewed prices and inventory reconciliation records cannot be imported from a browser backup.");
     }
     return verifiedLedger(next);
   }
+  if (!same(before.referencePriceHistory ?? [], next.referencePriceHistory ?? [])) fail("Reference-price history can only be written by the Owner review action.");
   if (!same(before.legacy, next.legacy)) fail("Legacy costs can only be brought in through the explicit backup import.");
   for (const order of before.orders) {
     const candidate = next.orders.find(row => row.id === order.id);
@@ -143,11 +144,19 @@ export function prepareWorkspaceWrite(previous: WorkspaceManifest, incoming: Wor
   }
   if (costApprovals.length > 1 || addedHistory.length > 1) fail("Review one cost or price change at a time.");
   const current = accountingState(before), updated = accountingState(next);
+  for (const [scope, draft] of Object.entries(next.draft)) {
+    if (same(before.draft[scope], draft)) continue;
+    const [, supplier] = JSON.parse(scope) as [string, string];
+    const problem = requestedDeliveryIssue(next.methods[key(supplier)], draft.requestedDelivery, new Date(when));
+    if (problem) fail(problem);
+  }
   for (const order of next.orders.filter(row => !before.orders.some(old => old.id === row.id))) {
     const draft = { ...emptyDraft(), note: order.note, orderNumber: order.number, requestedDelivery: order.requestedDelivery,
       lines: Object.fromEntries(order.lines.map(line => [line.id, { qty: line.qty, note: line.note }])) };
     const blockers = minimumOrderBlocks(current.methods[key(order.supplier)], selectedLines(current, storeId, order.supplier, draft),
       draft.requestedDelivery ?? "", new Date(when));
+    const dateProblem = requestedDeliveryIssue(current.methods[key(order.supplier)], draft.requestedDelivery, new Date(when));
+    if (dateProblem) fail(dateProblem);
     if (blockers.length) fail(blockers.join(" "));
     const verified = snapshot(current, storeId, order.supplier, draft, order.id, when);
     if (!same(verified.lines, order.lines) || !same(verified.supplierRules, order.supplierRules)) fail("The order snapshot does not match current products and supplier rules.");
@@ -188,10 +197,15 @@ export function prepareWorkspaceWrite(previous: WorkspaceManifest, incoming: Wor
   }
   for (const field of priceChanges) {
     const id = before.catalog.products.find(row => key(storeId, row.id) === field)?.id;
-    if (id && before.history.some(row => row.productId === id) && !addedHistory.some(row => row.productId === id)) {
-      fail("An invoice-reviewed price can only change through a new price review.");
+    if (id && !addedHistory.some(row => row.productId === id)) {
+      fail("Change an existing reference price through the Owner price review.");
     }
   }
+  if (before.catalog.products.some(product => {
+    const updatedProduct = next.catalog.products.find(row => row.id === product.id);
+    return updatedProduct && (!same(product.price, updatedProduct.price) ||
+      (priceFor(current, storeId, product) && product.unit !== updatedProduct.unit));
+  })) fail("Review changes to an existing price or its purchase unit through the Owner price editor.");
   for (const invoice of next.invoices) {
     const old = before.invoices.find(row => row.id === invoice.id);
     for (const [id, decision] of Object.entries(invoice.orderReview ?? {})) {

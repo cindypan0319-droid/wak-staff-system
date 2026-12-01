@@ -8,7 +8,7 @@ const tabNames = {
 };
 const moreTabs = new Set(["Import", "Stock & Reorder", "Cost Preview", "Product Backup", "Full Backup"]);
 const actionNames = {
-  "Save draft": "保存草稿", "Copy list": "复制清单", "Mark as ordered": "标记已下单",
+  "Save draft": "保存草稿", "Copy list": "复制清单", "Mark as ordered": "已发送，标记下单",
   "生成订购邮件 / Generate order email": "生成订购邮件", "Regenerate order email": "重新生成邮件",
   "复制主题 / Copy subject": "复制主题", "复制正文 / Copy body": "复制正文",
   "Open supplier website ↗": "打开供应商网站 ↗", "Save supplier profile": "保存供应商",
@@ -32,6 +32,15 @@ export async function editSupplier(page) {
   await openDetails(page, /^供应商详情$/);
   await action(page, "编辑供应商").click();
 }
+export const deliveryButton = page => page.getByRole("button", { name: /^(选择希望送货日期|希望送货日期：)/ });
+export async function chooseDelivery(page, date) {
+  await deliveryButton(page).click();
+  const calendar = page.getByRole("dialog", { name: "选择希望送货日期" });
+  const target = calendar.getByRole("button", { name: new RegExp("^" + date) });
+  for (let tries = 0; tries < 3 && !(await target.count()); tries++)
+    await calendar.getByRole("button", { name: "下个月" }).click();
+  await target.click();
+}
 export async function note(page, sku, draft = false) {
   const region = draft ? draftItem(page, sku) : product(page, sku);
   const field = region.locator('input[aria-label^="' + (draft ? "草稿备注：" : "本次订单备注：") + '"]');
@@ -42,7 +51,7 @@ export async function note(page, sku, draft = false) {
   return field;
 }
 const labels = {
-  Supplier: "供应商", "Search products": "搜索商品", "Requested delivery date": "希望送货日期", "Order note": "整单备注",
+  Supplier: "供应商", "Search products": "搜索商品", "Order note": "整单备注",
   "Order number (optional)": "订单号（可选）", "Order email subject": "邮件主题", "Order email body": "邮件正文", "Order email recipient": "收件人",
   "中文别名 / Chinese alias": "中文别名", "长期商品备注 / Long-term product note": "长期商品备注", "选择商品照片 / Choose product photos files": "选择商品照片 files",
   "Product name": "原商品名称", "Product SKU (optional)": "商品编码（可选）", "Pack / specification": "规格",

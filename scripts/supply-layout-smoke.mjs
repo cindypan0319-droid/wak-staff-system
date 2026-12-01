@@ -6,6 +6,8 @@ import { once } from "node:events";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
+import exceljs from "exceljs";
+import { openDetails } from "./supply-test-ui.mjs";
 
 const app = "http://127.0.0.1:4262";
 const backend = "http://127.0.0.1:4263";
@@ -40,7 +42,7 @@ let manifest = {
   ] }, productDetails: { fish: { alias: "炸鱼片", coverId: "cover", note: "放在冷冻柜左边" }, chips: { alias: "粗薯条", note: "蓝色箱装" } },
   productPreferences: { fish: { favorite: true } }, invoicePhotos: {}, draft: {}, orders: [],
   methods: { '["Example Foods"]': { note: "", url: "https://example.test/order", contact: "Fixture contact", cadence: "weekly", days: [2, 5],
-    cutoff: { mode: "relative", daysBefore: "1", weekday: 1, time: "14:00" },
+    cutoff: { mode: "day_before_end", daysBefore: "", weekday: 1, time: "" },
     minimum: "200", amountBasis: "net", amountCurrency: "AUD", minQuantity: "3", minUnit: "CTN" } },
   invoices: [], prices: {}, history: [], aliases: {}, legacy: [] },
 };
@@ -104,7 +106,7 @@ try {
         ...(onsite ? { "x-forwarded-for": siteIp } : {}) } }));
       await context.addInitScript(({ token, user, single }) => {
         localStorage.setItem("sb-127-auth-token", JSON.stringify({ access_token: token, refresh_token: token + "-refresh",
-          token_type: "bearer", expires_at: Math.floor(Date.now() / 1000) + 3600, expires_in: 3600, user }));
+          token_type: "bearer", expires_at: Math.floor(Date.now() / 1000) + 30 * 86400, expires_in: 30 * 86400, user }));
         localStorage.setItem("wak_single_login_token", single);
       }, { token, user: actor.user, single: actor.profile.single_login_token });
     }
@@ -116,13 +118,13 @@ try {
   const search = page => page.getByRole("searchbox", { name: "搜索商品" });
   const quantity = (page, label) => page.getByRole("textbox", { name: "数量：" + label, exact: true });
   const home = page => page.getByRole("link", { name: "← 返回首页" });
-  const shot = async (page, suffix) => {
+  const shot = async (page, suffix, fromTop = true) => {
     if (output) {
       await mkdir(output, { recursive: true });
-      await page.evaluate(() => {
+      await page.evaluate(scrollToTop => {
         document.activeElement?.blur();
-        window.scrollTo({ top: 0, behavior: "instant" });
-      });
+        if (scrollToTop) window.scrollTo({ top: 0, behavior: "instant" });
+      }, fromTop);
       await page.screenshot({ path: path.join(output, "WAK-采购-" + suffix + ".png"), animations: "disabled" });
     }
   };
@@ -165,7 +167,7 @@ try {
   assert.equal(await desktopDraft.getByLabel("草稿数量：粗薯条").inputValue(), "1");
   assert.equal(await desktopDraft.getByLabel("草稿数量：炸鱼片").inputValue(), "1");
   assert.equal(await button(owner, "生成订购邮件").isDisabled(), true);
-  assert.equal(await button(owner, "标记已下单").isDisabled(), true);
+  assert.equal(await button(owner, "已发送，标记下单").count(), 0);
   await desktopDraft.getByText(/整单最少 3 CTN，当前 2/).waitFor();
   await desktopDraft.getByText("复制清单与其他下单方式", { exact: true }).click();
   assert.equal(await button(owner, "复制清单").isDisabled(), true);
@@ -175,6 +177,7 @@ try {
   await owner.getByRole("combobox", { name: "按分类筛选" }).selectOption("all");
   assert.equal(await quantity(owner, "炸鱼片").inputValue(), "1");
   await shot(owner, "桌面");
+  const beforeLeaving = saves;
   await home(owner).click();
   await button(owner, "取消").click();
   assert.equal(await quantity(owner, "炸鱼片").inputValue(), "1");
@@ -185,11 +188,11 @@ try {
   await button(owner, "保存后离开").click();
   await owner.getByRole("alert").filter({ hasText: "仍留在本页" }).waitFor();
   assert.equal(new URL(owner.url()).pathname, "/manager/supply-list");
-  assert.equal(saves, 0);
+  assert.equal(saves, beforeLeaving);
   failSave = false;
   await button(owner, "保存后离开").click();
   await owner.waitForURL("**/staff/home");
-  assert.equal(saves, 1);
+  assert.equal(saves, beforeLeaving + 1);
   assert.equal(manifest.state.draft[foods].lines.fish.qty, "1");
   assert.equal(manifest.state.draft[packaging].lines.wrap.qty, "1");
   await owner.goto(app + "/manager/supply-list");
@@ -197,7 +200,7 @@ try {
   await home(owner).click();
   await button(owner, "直接离开").click();
   await owner.waitForURL("**/staff/home");
-  assert.equal(saves, 1);
+  assert.equal(saves, beforeLeaving + 1);
   assert.equal(manifest.state.draft[foods].lines.fish.qty, "1");
   console.log("PASS desktop: navigation, collapsed panels, independent filtered draft, four minimum gates, atomic save, error/cancel and discard.");
 
@@ -229,7 +232,19 @@ try {
   const drawer = manager.getByRole("dialog", { name: "采购草稿 · 已选 2 项" });
   assert.equal(await drawer.getByLabel("草稿数量：炸鱼片").inputValue(), "1");
   assert.equal(await drawer.getByLabel("草稿数量：粗薯条").inputValue(), "1");
+  await drawer.getByText("Battered Flathead", { exact: true }).waitFor();
+  await drawer.getByText("购买：CTN（箱）", { exact: true }).first().waitFor();
+  await button(drawer, "查看草稿商品照片：炸鱼片").waitFor();
   await shot(manager, "手机草稿");
+  await manager.clock.setFixedTime(new Date("2026-12-03T13:00:00Z"));
+  await button(drawer, "选择希望送货日期").click();
+  const calendar = manager.getByRole("dialog", { name: "选择希望送货日期" });
+  assert.equal(await calendar.getByRole("button", { name: /^2026-12-03.*已过去/ }).isDisabled(), true);
+  assert.equal(await calendar.getByRole("button", { name: /^2026-12-04.*已过截单/ }).isDisabled(), true);
+  assert.equal(await calendar.getByRole("button", { name: /^2026-12-05.*不送货/ }).isDisabled(), true);
+  await shot(manager, "送货日历");
+  await calendar.getByRole("button", { name: /^2026-12-08/ }).click();
+  await drawer.getByRole("button", { name: /希望送货日期：2026-12-08 · 星期二/ }).waitFor();
   await drawer.getByRole("button", { name: "备注", exact: true }).first().click();
   assert.equal(await drawer.locator('input[aria-label^="草稿备注："]').count(), 1);
   await drawer.getByRole("button", { name: "备注", exact: true }).first().click();
@@ -242,11 +257,25 @@ try {
   await drawer.getByLabel("邮件正文").waitFor();
   assert.match(await drawer.getByLabel("邮件正文").inputValue(), /Battered Flathead/);
   assert.match(await drawer.getByLabel("邮件正文").inputValue(), /Classic Chips/);
+  await openDetails(drawer, /^特殊要求（中文）$/);
+  const chinese = "请下午两点后送货，如果缺货请先打电话，不要换品牌";
+  const english = "Please deliver after 2 pm. If an item is out of stock, please call first. Do not change brands.";
+  await drawer.getByLabel("中文特殊要求").fill(chinese);
+  await button(drawer, "转成英文").click();
+  await drawer.getByText(/尚未配置翻译服务/).waitFor();
+  assert.equal(await drawer.getByLabel("英文特殊要求").inputValue(), "");
+  await drawer.getByLabel("英文特殊要求").fill(english);
+  assert.ok(!(await drawer.getByLabel("邮件正文").inputValue()).includes(english));
+  await button(drawer, "确认并插入英文").click();
+  assert.ok((await drawer.getByLabel("邮件正文").inputValue()).includes(english));
+  assert.ok(!(await drawer.getByLabel("邮件正文").inputValue()).includes(chinese));
+  await button(drawer, "已发送，标记下单").waitFor();
   await draftQty.fill("1");
   await draftQty.press("Enter");
   assert.equal(await button(drawer, "重新生成邮件").isDisabled(), true);
   const saveBox = await button(drawer, "保存草稿").boundingBox();
   assert.ok(saveBox && saveBox.y + saveBox.height <= 844, "draft actions stay in the mobile viewport");
+  await drawer.getByText("草稿已保存", { exact: true }).waitFor({ timeout: 8000 });
   await button(drawer, "收起").click();
   await drawer.waitFor({ state: "hidden" });
   const twoUsers = await Promise.all([pageFor("STAFF", true), pageFor("MANAGER", false)]);
@@ -255,8 +284,76 @@ try {
     assert.equal(await search(denied).count(), 0);
   }
   assert.equal((await fetch(app + "/api/supply/file")).status, 401);
+  const audit = await pageFor("OWNER", false);
+  await button(audit, "增加数量：Chicken Salt").click();
+  await audit.getByText("草稿已自动保存。", { exact: true }).waitFor();
+  assert.equal(manifest.state.draft[foods].lines.salt.qty, "1");
+  assert.equal(await audit.getByRole("button", { name: /^(生成订购邮件|重新生成邮件)$/ }).isDisabled(), true);
+  await audit.reload();
+  assert.equal(await quantity(audit, "Chicken Salt").inputValue(), "1");
+  await openDetails(audit, /^供应商详情$/);
+  await openDetails(audit, /^订购邮件模板$/);
+  await button(audit, "编辑邮件模板").click();
+  await audit.getByLabel("建议发件邮箱").fill("shop@example.test");
+  await audit.getByLabel("收件邮箱").fill("orders@example.test");
+  await audit.getByLabel("抄送邮箱（可选）").fill("manager@example.test");
+  await audit.getByLabel("默认主题").fill("WAK Order {reference} — {deliveryDate}");
+  await audit.getByLabel("清单后的感谢").fill("Thank you for your help.");
+  await button(audit, "保存邮件模板").click();
+  await audit.getByText("订购邮件模板已保存。", { exact: true }).waitFor();
+  assert.equal(manifest.state.methods['["Example Foods"]'].orderEmail.fromEmail, "shop@example.test");
+  assert.equal(manifest.state.orders.length, 0);
+  const examplePhone = await pageFor("MANAGER", true, 390, 844);
+  await openDetails(examplePhone, /^供应商详情$/);
+  await openDetails(examplePhone, /^订购邮件模板$/);
+  await button(examplePhone, "查看完整示例").click();
+  assert.match(await examplePhone.getByLabel("示例正文").inputValue(), /\[EXAMPLE\].*Sample Teriyaki Sauce/);
+  assert.match(await examplePhone.getByLabel("示例主题").inputValue(), /EXAMPLE-ONLY/);
+  await examplePhone.getByRole("region", { name: "示例邮件" }).evaluate(element => element.scrollIntoView({ block: "start" }));
+  await shot(examplePhone, "邮件模板示例", false);
+  assert.equal(manifest.state.orders.length, 0);
+  assert.equal(await button(examplePhone, "批量更新价格").count(), 0);
+  const stale = await pageFor("OWNER", false);
+  await quantity(stale, "Chicken Salt").waitFor();
+  await quantity(audit, "Chicken Salt").fill("2");
+  await audit.getByText("草稿已自动保存。", { exact: true }).waitFor();
+  await quantity(stale, "Chicken Salt").fill("5");
+  await stale.getByText(/自动保存失败，修改仍在页面上/).waitFor();
+  assert.equal(await quantity(stale, "Chicken Salt").inputValue(), "5");
+  assert.equal(manifest.state.draft[foods].lines.salt.qty, "2");
+  await audit.getByLabel("商品操作：炸鱼片").click();
+  await button(audit, "编辑价格").click();
+  const price = audit.getByRole("dialog", { name: "编辑价格" });
+  await price.getByLabel("新单价").fill("60.25");
+  await price.getByLabel("价格来源").fill("Test supplier quotation");
+  await button(price, "预览价格").click();
+  await price.getByRole("checkbox", { name: "我已核对选择、单位、价格和生效日期" }).check();
+  await button(price, "确认更新 1 项价格").click();
+  await price.waitFor({ state: "hidden" });
+  assert.equal(manifest.state.referencePriceHistory[0].old.amount, "58.00");
+  assert.equal(manifest.state.referencePriceHistory[0].next.amount, "60.25");
+  assert.equal(manifest.state.referencePriceHistory[0].reviewer, actors["fixture-owner"].user.id);
+  await button(audit, "批量更新价格").click();
+  const batch = audit.getByRole("dialog", { name: "批量更新价格" });
+  const workbook = new exceljs.Workbook();
+  const sheet = workbook.addWorksheet("QA");
+  sheet.addRows([["供应商", "商品编码", "商品名称", "单价", "购买单位", "币种", "GST 口径", "生效日期"],
+    ["Example Foods", "F-100", "", "", "CTN", "AUD", "net", "2026-11-30"],
+    ["Example Foods", "", "Atlantic Salmon Portions", "26", "BAG", "AUD", "net", "2026-11-30"]]);
+  await batch.getByLabel("选价格文件").setInputFiles({ name: "synthetic-qa.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    buffer: Buffer.from(await workbook.xlsx.writeBuffer()) });
+  await batch.getByText("空白价格，跳过且不覆盖旧价。", { exact: true }).waitFor();
+  await batch.getByRole("combobox", { name: /第 3 行 人工匹配/ }).selectOption("salmon");
+  await batch.getByRole("checkbox", { name: "我已核对选择、单位、价格和生效日期" }).check();
+  await button(batch, "确认更新 1 项价格").click();
+  await batch.waitFor({ state: "hidden" });
+  assert.equal(manifest.state.referencePriceHistory.length, 2);
+  assert.equal(manifest.state.referencePriceHistory[1].source.label, "synthetic-qa.xlsx");
+  assert.equal(manifest.state.prices[JSON.stringify([store, "fish"])].amount, "60.25");
+  assert.equal(manifest.state.prices[JSON.stringify([store, "salmon"])].amount, "26");
+  assert.equal(manifest.state.orders.length, 0);
   assert.deepEqual(pageErrors, []);
-  console.log("PASS mobile and roles: quantity, selected filter, private photo, unified editor, protected price, drawer, Staff/off-site/anonymous checks, no runtime exceptions.");
+  console.log("PASS mobile, timezone calendar, no-cost sample, unpriced draft autosave, stale-device protection, manual + XLSX price review, confirmed-only English, and role/file checks.");
 } finally {
   await browser?.close();
   server.kill();

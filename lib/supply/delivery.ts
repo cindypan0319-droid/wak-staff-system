@@ -2,7 +2,7 @@ import { canonical, decimal, decimalText, lineSubtotal, money, quantity, validDa
 
 export const TIME_ZONE = "Australia/Melbourne";
 export const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-export type Cutoff = { mode: "relative" | "weekday"; daysBefore: string; weekday: number; time: string };
+export type Cutoff = { mode: "relative" | "weekday" | "day_before_end"; daysBefore: string; weekday: number; time: string };
 export type SupplierProfile = {
   url: string; note: string; phone?: string; email?: string; other?: string; contact?: string;
   cadence?: "weekly" | "fortnightly" | "on_demand" | "other" | "";
@@ -54,6 +54,7 @@ function subtractLead(date: string, lead: number, business: boolean) {
   return result;
 }
 function cutoffDate(date: string, rule: Cutoff) {
+  if (rule.mode === "day_before_end") return date;
   if (rule.mode === "relative") return addDays(date, -Number(rule.daysBefore));
   const gap = (weekday(date) - rule.weekday + 7) % 7;
   return addDays(date, -(gap || 7));
@@ -61,47 +62,54 @@ function cutoffDate(date: string, rule: Cutoff) {
 export function deliveryCutoffAt(profile: SupplierProfile | undefined, date: string) {
   if (!profile || !validDate(date) || (profile.effective && date < profile.effective)) return null;
   const rule = profile.byDay?.[weekday(date)] ?? profile.cutoff;
-  return rule ? wallClock(cutoffDate(date, rule), rule.time) : null;
+  if (!rule || (rule.mode === "relative" && !/^\d{1,2}$/.test(rule.daysBefore)) ||
+      (rule.mode === "weekday" && (!Number.isInteger(rule.weekday) || rule.weekday < 0 || rule.weekday > 6))) return null;
+  return wallClock(cutoffDate(date, rule), rule.mode === "day_before_end" ? "00:00" : rule.time);
 }
 export function deliveryCheck(profile: SupplierProfile | undefined, date: string, now: Date) {
   const messages: string[] = [];
-  if (!validDate(date)) return { eligible: false, known: false, messages: ["Enter a valid requested date."] };
+  const blockers: string[] = [];
+  if (!validDate(date)) return { eligible: false, known: false, messages: ["Enter a valid requested date."], blockers: ["请选择有效的送货日期。"] };
   const today = melbourneDay(now);
-  if (date < today) return { eligible: false, known: true, messages: ["Requested delivery date has already passed in Melbourne."] };
+  if (date < today) return { eligible: false, known: true, messages: ["Requested delivery date has already passed in Melbourne."], blockers: ["该日期在墨尔本已过去。"] };
   if (!profile || (profile.effective && date < profile.effective)) {
-    return { eligible: false, known: false, messages: ["Supplier rules are unconfirmed for this date. Check with the supplier."] };
+    return { eligible: true, known: false, messages: ["Supplier rules are unconfirmed for this date. Check with the supplier."], blockers };
   }
   const day = weekday(date);
   const scheduled = profile.cadence === "weekly" || profile.cadence === "fortnightly";
   const cadenceKnown = scheduled && !!profile.days?.length &&
     (profile.cadence !== "fortnightly" || !!profile.anchor && validDate(profile.anchor));
-  let eligible = true;
+  const block = (message: string, chinese: string) => { messages.push(message); blockers.push(chinese); };
   if (!cadenceKnown) messages.push("Delivery schedule is unconfirmed for this date. Check with the supplier.");
   else {
-    if (!profile.days!.includes(day)) { eligible = false; messages.push("Requested date is outside the saved supplier delivery days."); }
+    if (!profile.days!.includes(day)) block("Requested date is outside the saved supplier delivery days.", "供应商在该星期不送货。");
     if (profile.cadence === "fortnightly" && (daysBetween(monday(profile.anchor!), monday(date)) % 14 !== 0 || date < monday(profile.anchor!))) {
-      eligible = false;
-      messages.push("Requested date is outside the saved fortnightly delivery cycle.");
+      block("Requested date is outside the saved fortnightly delivery cycle.", "该日期不在供应商的隔周送货周期内。");
     }
   }
-  const leadKnown = has(profile.lead) && !!profile.dayType;
+  const leadKnown = /^\d{1,2}$/.test(profile.lead ?? "") && (profile.dayType === "calendar" || profile.dayType === "business");
   if (leadKnown) {
     const latest = subtractLead(date, Number(profile.lead), profile.dayType === "business");
-    if (today > latest) { eligible = false; messages.push(`Lead time missed. Latest ordering date was ${latest}.`); }
+    if (today > latest) block(`Lead time missed. Latest ordering date was ${latest}.`, `提前期不足，最迟下单日为 ${latest}。`);
     else messages.push(`Latest day under lead-time rule: ${latest}${profile.dayType === "business" ? " (Mon–Fri, public holidays not included)" : ""}.`);
   }
   const rule = profile.byDay?.[day] ?? profile.cutoff;
   let cutoffKnown = false;
   if (rule) {
-    const lastDate = cutoffDate(date, rule);
     const clock = deliveryCutoffAt(profile, date);
     cutoffKnown = !!clock;
     if (!clock) messages.push("Cutoff time is ambiguous or invalid during a Melbourne clock change. Check with the supplier.");
-    else if (now >= clock) { eligible = false; messages.push(`Cutoff missed: ${lastDate} at ${rule.time} (Melbourne).`); }
-    else messages.push(`Saved rule cutoff: ${lastDate} at ${rule.time} (Melbourne).`);
+    else {
+      const boundary = zonedParts(clock);
+      if (now >= clock) block(`Cutoff missed: ${boundary.date} at ${boundary.time} (Melbourne).`, `已过截单：${boundary.date} ${boundary.time}（墨尔本）。`);
+      else messages.push(`Saved rule cutoff: ${boundary.date} at ${boundary.time} (Melbourne).`);
+    }
   } else messages.push("Cutoff is unconfirmed.");
-  return { eligible, known: cadenceKnown && leadKnown && cutoffKnown, messages };
+  return { eligible: blockers.length === 0, known: cadenceKnown && leadKnown && cutoffKnown, messages, blockers };
 }
+
+export const requestedDeliveryIssue = (profile: SupplierProfile | undefined, date: string | undefined, now: Date) =>
+  date ? deliveryCheck(profile, date, now).blockers.join(" ") || null : null;
 
 export function possibleDelivery(profile: SupplierProfile | undefined, now: Date) {
   const today = melbourneDay(now);
@@ -114,7 +122,8 @@ export function possibleDelivery(profile: SupplierProfile | undefined, now: Date
 }
 
 export function profileSummary(profile: SupplierProfile) {
-  const showCutoff = (cutoff: Cutoff) => cutoff.mode === "weekday" ? `${DAYS[cutoff.weekday]} ${cutoff.time} cutoff`
+  const showCutoff = (cutoff: Cutoff) => cutoff.mode === "day_before_end" ? "Before delivery day begins (Melbourne)" :
+    cutoff.mode === "weekday" ? `${DAYS[cutoff.weekday]} ${cutoff.time} cutoff`
     : `${cutoff.daysBefore} day(s) before at ${cutoff.time}`;
   return [
     profile.cadence === "on_demand" ? "By arrangement" : profile.cadence === "other" ? "Custom schedule" :
