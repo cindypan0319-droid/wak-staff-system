@@ -51,6 +51,8 @@ export function suggestCategory(product: Classifiable): ProductCategory {
   const label = [name, normalize(product.description ?? "")].filter(Boolean).join(" ");
   const pack = normalize(product.pack ?? "");
   // Containers and cleaning goods can mention foods they hold or equipment they clean.
+  // Paper weight identifies a packaging satchel even when the finish is listed as "bleach".
+  if (/\bsatchels?\b/.test(label) && /\b\d+\s*gsm\b/.test(`${label} ${pack}`)) return "packaging";
   const cleaning = /\b(?:disinfectant|saniti[sz]er|detergent|hand soap|(?:floor|stainless|oven|grill|glass) cleaner|oven grill cleaner|scouring sponge|scourer|wiper roll|cleaning wipes?|hand towel roll|garbage bags?|bin liners?|bleach|(?:poly|ldpe|nitrile) gloves?)\b/;
   if (cleaning.test(label)) return "cleaning";
   const packaging = /\b(?:sauce cups?|soup cups?|foam (?:dinner packs?|pack|burger clams?|clams?)|(?:small|large) foam clams?|(?:snack|takeaway|lunch) box|checkout bags?|bottle bags?|chip bags?|kebab bags?|souvlaki .{0,20}bags?|food wrap|cling wrap|alumini?um foil|grease(?:proof)? paper|dome lids?|round (?:lid|lids|tub)|plastic sporks?|cake trays?|lunch napkins?|food containers?|meal containers?)\b/;

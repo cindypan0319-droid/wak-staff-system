@@ -515,6 +515,7 @@ test("category rules use the product rather than a shared ingredient or containe
     ["600ML X 24 PET SCH TRAD BROWN CREAM SODA", "drinks"],
     ["OPACK Foam Burger Clam TG200", "packaging"],
     ["Bleach satchel with gloves", "cleaning"],
+    ["Bleach Satchel 49gsm 380x240+80", "packaging"],
     ["Oven grill cleaner", "cleaning"],
     ["Harvest Choice 13 mm (3x5kg)", "potatoes"],
     ["200 X G650", "uncategorized"],
