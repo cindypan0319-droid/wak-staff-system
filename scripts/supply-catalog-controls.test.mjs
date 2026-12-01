@@ -5,7 +5,7 @@ import { readCatalog } from "../lib/supply/catalog.ts";
 import { defaultPurchaseStep, stepForProduct } from "../lib/supply/purchase-quantity.ts";
 import { readSupplyBackup, createSupplyBackup } from "../lib/supply/full-backup.ts";
 import { catalogueCategories, effectiveCategory, groupCategories, suggestCategory } from "../lib/supply/categories.ts";
-import { archiveProductCategory, moveCategoryPosition, moveProductsToCategory, saveProductCategory, setProductInactive } from "../lib/supply/catalogue-controls.ts";
+import { archiveProductCategory, deactivateProducts, moveCategoryPosition, moveProductsToCategory, saveProductCategory, setProductInactive } from "../lib/supply/catalogue-controls.ts";
 import { draftSaveIssue } from "../lib/supply/draft-review.ts";
 import { emptyData, emptyDraft, key, estimate, matchProduct, mergeCatalog, quantity, selectedLines, snapshot } from "../lib/supply/model.ts";
 import { validateManualProduct } from "../lib/supply/manual-products.ts";
@@ -110,4 +110,25 @@ test("shared categories round-trip; rename, manual bulk assignment and archive p
   assert.ok(!catalogueCategories(archived.productCategories).some(row => row.id === category.id));
   assert.equal(archived.productPreferences[cleanser.id].category, "uncategorized");
   assert.equal(archived.orders[0].lines[0].categoryLabelAtOrder, "饮品");
+});
+
+test("batch deactivation is all-or-nothing and touches only the selected products' active flags", () => {
+  const before = data();
+  const untouched = { ...soda, id: "unselected", code: "KEEP" };
+  before.catalog.products.push(untouched);
+  before.draft[draftKey] = draft("2");
+  before.orders = [snapshot(before, store, supplier, draft("1"), "historical", now.toISOString())];
+  const prior = structuredClone(before);
+  for (const invalid of [[], [soda.id, "missing"], [soda.id, soda.id]]) {
+    assert.throws(() => deactivateProducts(before, invalid), /本次未停用任何商品/);
+    assert.deepEqual(before, prior);
+  }
+  const after = deactivateProducts(before, [soda.id, cleanser.id]);
+  assert.deepEqual(after.catalog.products, [{ ...soda, inactive: true }, { ...cleanser, inactive: true }, untouched]);
+  assert.deepEqual(before, prior);
+  const {catalog: oldCatalog,...oldOther}=before, {catalog: newCatalog,...newOther}=after;
+  assert.deepEqual(newOther, oldOther);
+  assert.equal(newCatalog.products[2], oldCatalog.products[2]);
+  assert.throws(() => deactivateProducts(after,[soda.id,untouched.id]), /已停用/);
+  assert.equal(after.catalog.products[2].inactive, undefined);
 });

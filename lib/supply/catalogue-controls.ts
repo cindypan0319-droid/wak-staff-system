@@ -9,6 +9,15 @@ export function setProductInactive(data: Data, productId: string, inactive: bool
     row.id === productId ? { ...row, inactive } : row) } };
 }
 
+export function deactivateProducts(data: Data, productIds: readonly string[]) {
+  const ids = new Set(productIds);
+  const available = data.catalog.products.filter(row => ids.has(row.id) && !row.inactive);
+  if (!ids.size || ids.size !== productIds.length || available.length !== ids.size)
+    throw new Error("名单中有找不到、重复或已停用的商品。请核对后再保存；本次未停用任何商品。");
+  return { ...data, catalog: { ...data.catalog, products: data.catalog.products.map(row =>
+    ids.has(row.id) ? { ...row, inactive: true } : row) } };
+}
+
 export function productsInCategory(data: Data, id: ProductCategory) {
   return data.catalog.products.filter(product => effectiveCategory(product, data.productPreferences?.[product.id], data.productCategories) === id);
 }
