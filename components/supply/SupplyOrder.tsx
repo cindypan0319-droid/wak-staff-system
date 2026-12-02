@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import type { Product } from "../../lib/supply/catalog";
 import { decimal, decimalText, emptyDraft, estimate, key, lineSubtotal, money, priceFor, quantity, selectedLines, snapshot, type Data, type Draft } from "../../lib/supply/model";
 import { deliveryCutoffAt, minimumOrderBlocks, orderRuleMessages, requestedDeliveryIssue, supplierOrderingContact } from "../../lib/supply/delivery";
-import { draftSaveIssue } from "../../lib/supply/draft-review";
 import { load } from "../../lib/supply/local-store";
 import { emailCopiesValid, emailFingerprint, insertEmailRequest, makeOrderEmail, missingEmailDetails, orderEmailItems, orderReference, templateAddressValid,
   type OrderEmailSnapshot } from "../../lib/supply/order-email";
@@ -21,10 +20,10 @@ import { purchaseUnitLabel } from "../../lib/supply/unit-label";
 import { stepForProduct } from "../../lib/supply/purchase-quantity";
 
 export type Commit = (next: Data, message: string) => Promise<boolean>;
-export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit, onEdit, onSaved, onStatus, shared, readVersion, role, onAdd, status,
+export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit, onEdit, onSaveDraft, onSaved, onStatus, shared, readVersion, role, onAdd, status,
   draftSaving, draftFailure, onReviewPrices }: {
   data: Data; store: string; supplier: string; draft: Draft; dirty: boolean; busy: boolean;
-  commit: Commit; onEdit: (value: Draft) => void; onSaved: () => void; onStatus: (message: string) => void;
+  commit: Commit; onEdit: (value: Draft | ((current: Draft) => Draft)) => void; onSaveDraft: () => void; onSaved: () => void; onStatus: (message: string) => void;
   shared?: boolean; readVersion?: () => Promise<number>;
   role?: "OWNER" | "MANAGER"; onAdd: () => void; status: string;
   draftSaving: boolean; draftFailure: string; onReviewPrices: (rows: ReferencePriceInput[], source: ReferencePriceSource, version: number) => Promise<void>;
@@ -108,6 +107,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   const emailStale = !!email && (email.key !== fingerprint || email.value.includePrices !== includePrices);
   const activeEmail = email && !cannotOrder && !emailStale ? email.value : undefined;
   const emailMissing = activeEmail ? missingEmailDetails(activeEmail, draft, savedMethod) : [];
+  const writing = busy || draftSaving;
   const special = draft.specialRequest ?? { chinese: "", english: "" };
   const specialNeedsReview = !!special.confirmedEnglish && (special.chinese.trim() !== (special.confirmedChinese ?? "") ||
     special.english.trim() !== special.confirmedEnglish);
@@ -123,12 +123,16 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     return current;
   }
   function editLine(id: string, qty: string, note: string) {
-    onEdit({ ...draft, lines: { ...draft.lines, [id]: { qty, note } } });
+    onEdit(current => ({ ...current, lines: { ...current.lines, [id]: { qty, note } } }));
   }
-  async function saveDraft() {
-    const issue = draftSaveIssue(data, store, supplier, draft);
-    if (issue) { onStatus(issue); return; }
-    if (await commit({ ...data, draft: { ...data.draft, [scope]: draft } }, "草稿已保存。")) onSaved();
+  function bumpLine(id: string, increment: string, step: bigint, direction: 1 | -1) {
+    onEdit(current => {
+      const line = current.lines[id] ?? { qty: "", note: "" };
+      const qty = quantity(line.qty, increment);
+      if (qty === null) return current;
+      const next = direction === 1 ? qty + step : qty >= step ? qty - step : 0n;
+      return { ...current, lines: { ...current.lines, [id]: { ...line, qty: decimalText(next, 3) } } };
+    });
   }
   async function order() {
     try {
@@ -246,7 +250,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       <div className={styles.productControls}>
         <div className={styles.productTools}>
           <button className={styles.compactTool} type="button" aria-label={`${favorite ? "取消收藏" : "收藏"}：${label}`}
-            aria-pressed={favorite} onClick={() => savePreference(p.id, { favorite: !favorite })}>{favorite ? "★" : "☆"}</button>
+            aria-pressed={favorite} disabled={writing} onClick={() => savePreference(p.id, { favorite: !favorite })}>{favorite ? "★" : "☆"}</button>
           <details className={styles.productMenu}>
             <summary aria-label={`商品操作：${label}`}>⋯</summary>
             <div onClick={event => { const menu = event.currentTarget.closest("details"); if (menu) menu.open = false; }}>
@@ -258,9 +262,9 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
           </details>
         </div>
         <div className={`${styles.stepper} ${styles.compactStepper}`}>
-          <button type="button" aria-label={`减少数量：${label}`} disabled={qty === null} onClick={() => editLine(p.id, decimalText(qty && qty >= step ? qty - step : 0n, 3), line.note)}>−</button>
+          <button type="button" aria-label={`减少数量：${label}`} disabled={qty === null} onClick={() => bumpLine(p.id, increment, step, -1)}>−</button>
           <input aria-label={`数量：${label}`} inputMode="decimal" value={line.qty} aria-invalid={qty === null} onChange={e => editLine(p.id, e.target.value, line.note)} placeholder="0" />
-          <button type="button" aria-label={`增加数量：${label}`} disabled={qty === null} onClick={() => editLine(p.id, decimalText((qty ?? 0n) + step, 3), line.note)}>+</button>
+          <button type="button" aria-label={`增加数量：${label}`} disabled={qty === null} onClick={() => bumpLine(p.id, increment, step, 1)}>+</button>
         </div>
       </div>
       {qty === null && <small className={`${styles.full} ${styles.error}`}>请核对原数量 {line.qty}；须手动改为 {increment} 的非负倍数，不会自动取整。</small>}
@@ -270,14 +274,14 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   }
 
   const draftActions = <div className={styles.draftButtons}>
-    <button className={styles.primary} type="button" disabled={busy || !dirty} onClick={() => void saveDraft()}>{draftSaving ? "正在保存…" : "保存草稿"}</button>
-    <button type="button" disabled={busy || cannotOrder} onClick={() => void generateEmail()}>{emailStale ? "重新生成邮件" : "生成订购邮件"}</button>
-    {activeEmail?.subject.trim() && activeEmail.body.trim() && <button type="button" disabled={busy || cannotOrder || specialNeedsReview}
+    <button className={styles.primary} type="button" disabled={writing || !dirty} onClick={onSaveDraft}>{draftSaving ? "正在保存…" : "保存草稿"}</button>
+    <button type="button" disabled={writing || cannotOrder} onClick={() => void generateEmail()}>{emailStale ? "重新生成邮件" : "生成订购邮件"}</button>
+    {activeEmail?.subject.trim() && activeEmail.body.trim() && <button type="button" disabled={writing || cannotOrder || specialNeedsReview}
       onClick={() => void order()}>已发送，标记下单</button>}
   </div>;
 
   const draftPanel = <>
-    <p className={styles.draftStatus} aria-live="polite">{draftSaving ? "正在自动保存…" : draftFailure && dirty ? "保存失败 · 修改仍在此处" :
+    <p className={styles.draftStatus} aria-live="polite">{draftSaving ? "后台保存中，可以继续选商品" : draftFailure && dirty ? "保存失败 · 修改仍在此处" :
       dirty ? shared ? "有修改，等待自动保存" : "有未保存的修改" : data.draft[scope] ? "草稿已保存" : "尚未保存草稿"}</p>
     {draftFailure && dirty && <p className={styles.ruleWarning} role="status">{draftFailure}</p>}
     {narrow && status && <p role="status" className={styles.status}>{status}</p>}
@@ -366,7 +370,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
       </div>}
     {!narrow && draftActions}
     {emailStale && <p role="status">草稿或供应商规则已变更，请重新生成邮件。</p>}
-    {activeEmail && <fieldset className={styles.emailPreview} disabled={busy}>
+    {activeEmail && <fieldset className={styles.emailPreview} disabled={writing}>
       <p>仅供预览，不会自动发送。实际下单后再标记已下单。</p>
       {!!emailMissing.length && <p>发送前请核对缺少的资料：{emailMissing.join("、")}。</p>}
       <p>建议发件邮箱：{activeEmail.fromEmail || "未设置"}。网页不能指定实际发件账号，请发送前核对。</p>
@@ -401,8 +405,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     </fieldset>}
     <details className={styles.orderHelp}><summary>复制清单与其他下单方式</summary>
       <div className={styles.actions}>
-        <button type="button" disabled={busy || cannotOrder} onClick={() => void copy()}>复制清单</button>
-        {supplierOrderingContact(savedMethod, "url") && <button type="button" disabled={busy || cannotOrder} onClick={() => void verifyOrdering().then(current => {
+        <button type="button" disabled={writing || cannotOrder} onClick={() => void copy()}>复制清单</button>
+        {supplierOrderingContact(savedMethod, "url") && <button type="button" disabled={writing || cannotOrder} onClick={() => void verifyOrdering().then(current => {
           const website = supplierOrderingContact(current.methods[methodKey], "url");
           if (!website) throw new Error("供应商订购网站已更新，请刷新后再试。");
           const url = new URL(website);
@@ -415,15 +419,15 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
   </>;
 
   return <>
-    <SupplierRules supplier={supplier} saved={savedMethod} products={allSupplierProducts} busy={busy} shared={shared} onSave={profile =>
+    <SupplierRules supplier={supplier} saved={savedMethod} products={allSupplierProducts} busy={writing} shared={shared} onSave={profile =>
       commit({ ...data, methods: { ...data.methods, [methodKey]: profile } }, "供应商资料已保存。")} />
     <div className={styles.orderWorkspace}>
       <section className={`${styles.card} ${styles.catalogue}`} aria-label="商品清单">
         <div className={styles.catalogueHeading}>
           <h2>商品清单</h2>
           <div className={styles.catalogueActions}>
-            {canReviewPrices && <button type="button" className={styles.secondarySmall} disabled={busy} onClick={() => setPriceEdit({})}>批量更新价格</button>}
-            <button type="button" className={styles.secondarySmall} disabled={busy} onClick={onAdd}>＋添加商品</button>
+            {canReviewPrices && <button type="button" className={styles.secondarySmall} disabled={writing} onClick={() => setPriceEdit({})}>批量更新价格</button>}
+            <button type="button" className={styles.secondarySmall} disabled={writing} onClick={onAdd}>＋添加商品</button>
           </div>
         </div>
         <div className={styles.findProducts}>
@@ -472,9 +476,9 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     </LocalDialog>}
     {viewer && <PhotoViewer photo={viewer} onClose={() => setViewer(undefined)} />}
     {canReviewPrices && priceEdit && (!priceEdit.productId || priceProduct) && <ReferencePriceEditor key={priceEdit.productId ?? "batch"}
-      data={data} store={store} supplier={supplier} product={priceProduct} busy={busy} onClose={() => setPriceEdit(undefined)} onApprove={onReviewPrices} />}
+      data={data} store={store} supplier={supplier} product={priceProduct} busy={writing} onClose={() => setPriceEdit(undefined)} onApprove={onReviewPrices} />}
     {editingProduct && <CatalogueProductEditor key={editingProduct.id} data={data} store={store} supplier={supplier} product={editingProduct}
-      busy={busy} commit={commit} role={role} shared={shared} photosFirst={editor?.photosFirst} onClose={() => setEditor(undefined)} />}
+      busy={writing} commit={commit} role={role} shared={shared} photosFirst={editor?.photosFirst} onClose={() => setEditor(undefined)} />}
     {viewedProduct && <LocalDialog title="商品详情" closeLabel="关闭" onClose={() => setDetailsId("")}>
       <h3>{data.productDetails?.[viewedProduct.id]?.alias || viewedProduct.name}</h3>
       <p>{viewedProduct.name}</p>

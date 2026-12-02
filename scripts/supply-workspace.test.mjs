@@ -5,6 +5,7 @@ import { createSupplyBackup, readSupplyBackup } from "../lib/supply/full-backup.
 import { createProductBackup, readProductBackup } from "../lib/supply/product-backup.ts";
 import { packWorkspace, unpackSharedWorkspace } from "../lib/supply/workspace-wire.ts";
 import { resolveInvoiceFile } from "../lib/supply/attachments.ts";
+import { prepareDraftPatch, remainingDraftEdits } from "../lib/supply/draft-patch.ts";
 import { prepareWorkspaceWrite, verifiedLedger } from "../lib/supply/store-validation.ts";
 import { importChoices, importChoice, reviewedImportBundle } from "../lib/supply/import-review.ts";
 
@@ -127,4 +128,25 @@ test("shared snapshot and metadata-only saves never read originals; exports keep
   const product=await readProductBackup((await createProductBackup(defer)).file);
   assert.equal(await product[0].files[0].text(),"original-photo");
   assert.equal(gets,5);
+});
+
+test("draft-only write validates catalogue scope and amounts, and acknowledgements retain later edits", () => {
+  const scope = key(store, "Test Foods");
+  const data = { ...emptyData(), catalog: { products: [{ id:"p", supplier:"Test Foods", name:"An item", unit:"CTN",
+    pack:null, price:null, step:"1", issues:[] }], sheets:[] } };
+  const draft = { note:"keep", orderNumber:"", lines:{ p:{qty:"2",note:"keep line"} } };
+  const base = structuredClone(data);
+  const added = prepareDraftPatch(data,store,{[scope]:{...draft,price:"do not copy"}}).draft[scope];
+  assert.equal(added.note,draft.note);
+  assert.equal(added.lines.p.qty,"2");
+  assert.equal(Object.hasOwn(added,"price"),false);
+  assert.deepEqual(data,base);
+  assert.throws(() => prepareDraftPatch(data,store,{[key("foreign","Test Foods")]:draft}),/供应商/);
+  assert.throws(() => prepareDraftPatch(data,store,{[scope]:{...draft,lines:{ alien:{qty:"2",note:""} }}}),/无法验证/);
+  assert.throws(() => prepareDraftPatch(data,store,{[scope]:{...draft,lines:{ p:{qty:1,note:""} }}}),/无法验证/);
+  assert.throws(() => prepareDraftPatch(data,store,{[scope]:{...draft,lines:{ p:{qty:"0.001",note:""} }}}),/购买步长/);
+  assert.throws(() => prepareDraftPatch(data,store,{[scope]:{...draft,requestedDelivery:"2024-01-02"}}),/过去|earlier|past/i);
+  const later = {...draft,note:"typed while saving"};
+  assert.deepEqual(remainingDraftEdits({[scope]:later},{[scope]:draft}),{[scope]:later});
+  assert.deepEqual(remainingDraftEdits({[scope]:draft},{[scope]:draft}),{});
 });
