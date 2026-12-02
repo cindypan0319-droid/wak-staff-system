@@ -1,9 +1,9 @@
 import { supabase } from "../supabaseClient";
 import type { InvoiceLink, SupplySnapshot } from "../server/supplyAccess";
-import type { Data } from "./model";
+import type { Data, Draft } from "./model";
 import type { ReferencePriceInput, ReferencePriceSource } from "./reference-prices";
 import { isDeferredAttachment, type DeferredAttachment } from "./attachments";
-import { assertWorkspaceManifest, FILE_PART_BYTES, packWorkspace, unpackSharedWorkspace, type Asset } from "./workspace-wire";
+import { assertWorkspaceManifest, FILE_PART_BYTES, object, packWorkspace, unpackSharedWorkspace, type Asset } from "./workspace-wire";
 
 export class SupplyRequestError extends Error {
   constructor(public readonly status: number, message: string) { super(message); }
@@ -21,7 +21,7 @@ export function sharedSupplyStore(userId: string) {
     if (error || data.session?.user.id !== userId) throw new SupplyRequestError(401, "Sign in to the WAK account again.");
     return { Authorization: `Bearer ${data.session.access_token}` };
   }
-  async function request(method: "GET" | "PUT" | "POST", body?: object, brief = false) {
+  async function request<Result extends { version: number } = SupplySnapshot>(method: "GET" | "PUT" | "POST" | "PATCH", body?: object, brief = false): Promise<Result> {
     const response = await fetch(`/api/supply/access${brief ? "?brief=1" : ""}`, { method, cache: "no-store",
       headers: { ...await headers(), ...(body ? { "Content-Type": "application/json" } : {}) }, body: body ? JSON.stringify(body) : undefined });
     const result = await response.json().catch(() => null);
@@ -29,10 +29,10 @@ export function sharedSupplyStore(userId: string) {
       401: "Sign in to the WAK account again.", 403: "Your WAK role or network does not permit this operation.",
       404: "Supplier Ordering is not enabled.", 503: "The WAK procurement database is not ready.",
     } as Record<number,string>)[response.status] || "The procurement request could not be completed.");
-    if (!result || !Number.isSafeInteger(result.version) || (!brief && result.schema !== "wak-supply-prod-v1")) {
+    if (!result || !Number.isSafeInteger(result.version) || (!brief && method !== "PATCH" && result.schema !== "wak-supply-prod-v1")) {
       throw new Error("Unexpected procurement response.");
     }
-    return result as SupplySnapshot;
+    return result as Result;
   }
   const url = (id: string, part: number | "finish", asset?: Asset) => "/api/supply/file?" + new URLSearchParams({
     id, part: String(part), ...(asset ? { type: asset.type, size: String(asset.size) } : {}),
@@ -100,6 +100,13 @@ export function sharedSupplyStore(userId: string) {
       hydrate(await request("POST", { documentId, version, reason, confirmed: true })),
     reviewPrices: async (rows: ReferencePriceInput[], source: ReferencePriceSource, version: number) =>
       hydrate(await request("POST", { operation: "reference-prices", rows, source, version, confirmed: true })),
+    async saveDrafts(drafts: Record<string, Draft>, version: number) {
+      const saved = await request<{ version: number; drafts: Record<string, Draft> }>("PATCH", { drafts, version });
+      if (saved.version !== version + 1 || !object(saved.drafts) ||
+          Object.keys(saved.drafts).length !== Object.keys(drafts).length || Object.keys(drafts).some(scope => !object(saved.drafts[scope])))
+        throw new Error("暂时无法确认草稿保存结果，请保留当前修改。");
+      return saved;
+    },
     async save(data: Data, importing = false) {
       const planned = new WeakMap<Blob, Asset>();
       const files = new Map<Asset, Blob>();

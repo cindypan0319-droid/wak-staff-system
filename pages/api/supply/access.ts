@@ -5,6 +5,7 @@ import { assertWorkspaceManifest, object, shortText } from "../../../lib/supply/
 import { prepareWorkspaceWrite, WorkspaceConflict, accountingState } from "../../../lib/supply/store-validation";
 import { invoiceOrderReviewError } from "../../../lib/supply/invoice-orders";
 import { reconciliation, reconciliationNotes } from "../../../lib/supply/model";
+import { prepareDraftPatch } from "../../../lib/supply/draft-patch";
 import { PRICE_BATCH_LIMIT, ReferencePriceError, updateReferencePrices, type ReferencePriceInput } from "../../../lib/supply/reference-prices";
 
 export const config = { api: { bodyParser: { sizeLimit: "2mb" } } };
@@ -15,6 +16,25 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     const { actor, snapshot } = context;
     if (req.method === "GET") return res.status(200).json(req.query.brief === "1" ? { version: snapshot.version } : snapshot);
     if (!object(req.body)) return res.status(400).end();
+    if (req.method === "PATCH") {
+      const stale = "其他设备已保存较新的草稿。你的修改仍在此页，未覆盖共享资料。";
+      if (req.body.version !== snapshot.version) return res.status(409).json({ error: stale });
+      let patch;
+      try { patch = prepareDraftPatch(accountingState(snapshot.manifest.state), snapshot.store, req.body.drafts); }
+      catch (error) {
+        return res.status(422).json({ error: error instanceof Error ? error.message : "无法核对草稿内容。" });
+      }
+      const candidate = { ...snapshot.manifest, state: { ...snapshot.manifest.state, draft: patch.draft } };
+      if (new TextEncoder().encode(JSON.stringify(candidate)).length > 1800000)
+        return res.status(422).json({ error: "采购资料接近容量上限，草稿没有覆盖原有资料。" });
+      const result = await serverSupabaseAdmin.rpc("wak_supply_save", { p_actor: actor, p_expected: snapshot.version,
+        p_manifest: candidate, p_import: false, p_owner_required: snapshot.role === "OWNER" });
+      if (result.error?.code === "40001") return res.status(409).json({ error: stale });
+      if (result.error?.code === "42501") return res.status(403).end();
+      if (result.error) return res.status(422).json({ error: "草稿保存失败。原有资料未改。" });
+      if (result.data?.version !== snapshot.version + 1) return res.status(503).json({ error: "暂时无法确认保存结果，请保留当前修改。" });
+      return res.status(200).json({ version: result.data.version, drafts: patch.edits });
+    }
     if (req.method === "POST") {
       if (snapshot.role !== "OWNER") return res.status(403).end();
       if (req.body.operation === "reference-prices") {

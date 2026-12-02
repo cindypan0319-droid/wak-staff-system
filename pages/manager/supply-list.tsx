@@ -18,6 +18,7 @@ import { FullBackup } from "../../components/supply/FullBackup";
 import { SupplyAccess, SupplyAccessMessage } from "../../components/supply/SupplyAccess";
 import { sharedSupplyStore, SupplyRequestError, type SharedSupplyStore } from "../../lib/supply/shared-store";
 import { draftsBeforeLeaving } from "../../lib/supply/draft-review";
+import { remainingDraftEdits } from "../../lib/supply/draft-patch";
 import { updateReferencePrices, type ReferencePriceInput, type ReferencePriceSource } from "../../lib/supply/reference-prices";
 import { LocalDialog } from "../../components/supply/PhotoGallery";
 import styles from "../../styles/Supply.module.css";
@@ -62,8 +63,10 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const [busy, setBusy] = useState(false);
   const [adding, setAdding] = useState(false);
   const [draftEdits, setDraftEdits] = useState<Record<string, Draft>>({});
+  const draftQueue = useRef<Record<string, Draft>>({});
   const [draftSaving, setDraftSaving] = useState(false);
   const [draftFailure, setDraftFailure] = useState("");
+  const [draftBlocked, setDraftBlocked] = useState(false);
   const [from, setFrom] = useState("");
   const [through, setThrough] = useState("");
   const [sourceStore, setSourceStore] = useState("");
@@ -74,6 +77,13 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const active = useRef(false);
   const leaving = useRef(false);
   const hasUnsavedDraft = Object.keys(draftEdits).length > 0;
+  const writing = busy || draftSaving;
+  const changeDraftEdits = useCallback((update: (current: Record<string, Draft>) => Record<string, Draft>) => {
+    const next = update(draftQueue.current);
+    draftQueue.current = next;
+    setDraftEdits(next);
+    return next;
+  }, []);
   useEffect(() => {
     if (!hasUnsavedDraft) return;
     const warn = (event: BeforeUnloadEvent) => {
@@ -139,27 +149,56 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
   const oldStores = storedStores.filter(([code]) => code !== STORE);
   const conflicts = data && sourceStore ? conflictingDrafts(data, sourceStore) : [];
   const draft = draftEdits[scope] ?? data?.draft[scope] ?? emptyDraft();
-  useEffect(() => {
-    if (!adapter || !storeId || !data || !hasUnsavedDraft || busy || leaveOpen || draftFailure) return;
-    const captured = draftEdits;
-    const timer = window.setTimeout(async () => {
-      if (active.current) return;
-      let next: Data;
-      try { next = draftsBeforeLeaving(data, storeId, captured); }
-      catch (error) { setDraftFailure((error as Error).message); return; }
-      setDraftSaving(true);
-      if (await commit(next, "草稿已自动保存。")) {
-        setDraftEdits(current => Object.fromEntries(Object.entries(current).filter(([id, value]) => value !== captured[id])));
-      } else setDraftFailure("自动保存失败，修改仍在页面上。请先核对提示再手动保存；其他设备的版本不会被覆盖。");
-      setDraftSaving(false);
-    }, 1800);
-    return () => window.clearTimeout(timer);
-  }, [adapter, storeId, data, hasUnsavedDraft, busy, leaveOpen, draftFailure, draftEdits, commit]);
+  const saveDraftChanges = useCallback(async (captured: Record<string, Draft>, automatic = false) => {
+    if (!data || active.current || !Object.keys(captured).length) return false;
+    let next: Data;
+    try { next = draftsBeforeLeaving(data, storeId, captured); }
+    catch (error) { setDraftFailure((error as Error).message); return false; }
 
-  function editDraft(value: Draft) {
-    setDraftEdits(previous => ({ ...previous, [scope]: value }));
+    if (!adapter) {
+      if (!await commit(next, "草稿已保存。")) return false;
+      changeDraftEdits(current => remainingDraftEdits(current, captured));
+      return true;
+    }
+
+    // Hold the shared write lock, not the UI. Edits made while this request is pending remain queued.
+    active.current = true;
+    setDraftSaving(true);
+    setDraftFailure("");
+    try {
+      const saved = await adapter.saveDrafts(captured, data.version);
+      setData(current => current && ({ ...current, version: saved.version, draft: { ...current.draft, ...saved.drafts } }));
+      const remaining = changeDraftEdits(current => remainingDraftEdits(current, captured));
+      setDraftBlocked(false);
+      if (!automatic || !Object.keys(remaining).length) setStatus(automatic ? "草稿已自动保存。" : "草稿已保存。");
+      return true;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "网络暂时不可用，请重试。";
+      setDraftFailure(`${automatic ? "自动保存失败" : "保存失败"}，修改仍在页面上。 ${reason}`);
+      setStatus(`Save failed. ${reason}`);
+      setDraftBlocked(true);
+      return false;
+    } finally {
+      active.current = false;
+      setDraftSaving(false);
+    }
+  }, [adapter, data, storeId, commit, changeDraftEdits]);
+
+  useEffect(() => {
+    if (!adapter || !storeId || !hasUnsavedDraft || writing || leaveOpen || draftFailure || draftBlocked) return;
+    const timer = window.setTimeout(() => void saveDraftChanges(draftQueue.current, true), 1050);
+    return () => window.clearTimeout(timer);
+  }, [adapter, storeId, hasUnsavedDraft, writing, leaveOpen, draftFailure, draftBlocked, draftEdits, saveDraftChanges]);
+
+  function editDraft(value: Draft | ((current: Draft) => Draft)) {
+    changeDraftEdits(previous => ({ ...previous, [scope]: typeof value === "function" ? value(previous[scope] ?? draft) : value }));
+    setStatus(current => /^草稿已(?:自动)?保存。$/.test(current) ? "" : current);
     // A corrected validation error can resume autosave. Connection/version failures require explicit retry.
-    setDraftFailure(current => current.startsWith("自动保存失败") ? current : "");
+    if (!draftBlocked) setDraftFailure("");
+  }
+  function saveCurrentDraft() {
+    const current = draftQueue.current[scope];
+    if (current) void saveDraftChanges({ [scope]: current });
   }
   async function reviewPrices(rows: ReferencePriceInput[], source: ReferencePriceSource, expectedVersion: number) {
     if (!data || busy || active.current || data.version !== expectedVersion) throw new Error("资料已更新，请关闭价格面板后重新预览。");
@@ -192,10 +231,10 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
     window.location.assign(HOME);
   }
   async function saveAndLeave() {
-    if (!data || !storeId || busy || active.current) return;
+    if (!data || !storeId || writing || active.current) return;
     setLeaveError("");
     try {
-      if (await commit(draftsBeforeLeaving(data, storeId, draftEdits), "草稿已保存。")) leaveHome();
+      if (await saveDraftChanges(draftQueue.current)) leaveHome();
       else setLeaveError("草稿保存失败，仍留在本页。请检查后再试。");
     } catch (error) {
       setLeaveError(error instanceof Error ? error.message : "草稿保存失败，仍留在本页。");
@@ -210,7 +249,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
         <div><span>WAK STAFF{storeId ? ` · ${storeId}` : ""}{!adapter && " · 本地演示"}</span><h1>供应商采购</h1></div>
         <a className={styles.backHome} href={HOME} onClick={event => {
           if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-          if (!hasUnsavedDraft && !busy) return;
+          if (!hasUnsavedDraft && !writing) return;
           event.preventDefault(); setLeaveError(""); setLeaveOpen(true);
         }}>← 返回首页</a>
       </header>
@@ -224,17 +263,17 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
         </details>
       </nav>
       {status && <p role="status" className={styles.status}>{status}</p>}
-      {leaveOpen && <LocalDialog title={hasUnsavedDraft ? "还有未保存的草稿" : "正在保存采购资料"} closeLabel="取消" closeDisabled={busy} onClose={() => setLeaveOpen(false)}>
-        <p>{hasUnsavedDraft ? "离开前可以保存各供应商的草稿。直接离开只会丢弃还没保存的修改。" : "请等待保存完成。"}</p>
+      {leaveOpen && <LocalDialog title={hasUnsavedDraft ? "还有未保存的草稿" : writing ? "正在保存采购资料" : "返回首页"} closeLabel="取消" closeDisabled={writing} onClose={() => setLeaveOpen(false)}>
+        <p>{hasUnsavedDraft ? "离开前可以保存各供应商的草稿。直接离开只会丢弃还没保存的修改。" : writing ? "请等待保存完成。" : "草稿已保存，可以返回首页。"}</p>
         {leaveError && <p role="alert" className={styles.error}>{leaveError}{status.startsWith("Save failed.") ? ` ${status}` : ""}</p>}
         <div className={styles.actions}>
-          {hasUnsavedDraft && <button className={styles.primary} type="button" disabled={busy} onClick={() => void saveAndLeave()}>{busy ? "正在保存…" : "保存后离开"}</button>}
-          <button type="button" disabled={busy} onClick={leaveHome}>{hasUnsavedDraft ? "直接离开" : "返回首页"}</button>
+          {hasUnsavedDraft && <button className={styles.primary} type="button" disabled={writing} onClick={() => void saveAndLeave()}>{writing ? "正在保存…" : "保存后离开"}</button>}
+          <button type="button" disabled={writing} onClick={leaveHome}>{hasUnsavedDraft ? "直接离开" : "返回首页"}</button>
         </div>
       </LocalDialog>}
       {!data ? <p role={readError ? "alert" : "status"}>{readError || "正在打开采购目录…"}</p> : <>
         {adding && <CatalogueProductEditor data={data} store={storeId} supplier={suppliers.includes(supplier) ? supplier : ""}
-          busy={busy} commit={commit} onClose={() => setAdding(false)} onSaved={setSupplier} shared={!!adapter} role={remote?.role} />}
+          busy={writing} commit={commit} onClose={() => setAdding(false)} onSaved={setSupplier} shared={!!adapter} role={remote?.role} />}
         {!adapter && (oldStores.length > 0 || !!data.archivedDrafts?.length || !!data.archivedPrices?.length || !!data.storeTransfers?.length) &&
           <details className={styles.card} open={oldStores.length > 0 || undefined}>
             <summary>Review local data from older store codes</summary>
@@ -304,36 +343,37 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
         </section>}
         {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup", "Catalogue Products", "Catalogue Categories"].includes(tab) && !suppliers.length && <section className={styles.card}>
           <p>{adapter ? "还没有商品。可以添加商品，或请店主核对备份。" : "还没有商品。可以添加商品，或从 Excel 导入。"}</p>
-          {tab === "Supply List" && <button type="button" disabled={busy} onClick={() => setAdding(true)}>＋添加商品</button>}
+        {tab === "Supply List" && <button type="button" disabled={writing} onClick={() => setAdding(true)}>＋添加商品</button>}
           <button type="button" onClick={() => selectTab(adapter ? "Full Backup" : "Import")}>打开导入预览</button></section>}
         {!["Import", "Cost Preview", "Cost Reconciliation", "Product Backup", "Full Backup", "Catalogue Products", "Catalogue Categories"].includes(tab) && !!suppliers.length && !suppliers.includes(supplier) && <p>请选择供应商。</p>}
         {(tab === "Catalogue Products" || tab === "Catalogue Categories") &&
           <CatalogueManagement key={tab} mode={tab === "Catalogue Products" ? "products" : "categories"}
             data={data} store={storeId} commit={(next, message, onFailure) => commit(next, message, false, onFailure)}
-            busy={busy} shared={!!adapter} role={remote?.role} />}
-        {tab === "Product Backup" && <ProductBackup data={data} busy={busy} commit={commit} />}
-        {tab === "Full Backup" && <FullBackup data={data} onImport={adapter && !busy && remote?.role === "OWNER" && data.version === 0 ?
+            busy={writing} shared={!!adapter} role={remote?.role} />}
+        {tab === "Product Backup" && <ProductBackup data={data} busy={writing} commit={commit} />}
+        {tab === "Full Backup" && <FullBackup data={data} onImport={adapter && !writing && remote?.role === "OWNER" && data.version === 0 ?
           value => commit(value, "Selected data imported. No costs posted.", true) : undefined} />}
         {tab === "Supply List" && storeId && suppliers.includes(supplier) &&
           <SupplyOrder key={scope} data={data} store={storeId} supplier={supplier} draft={draft} dirty={!!draftEdits[scope]} busy={busy} commit={commit} onStatus={setStatus}
             shared={!!adapter} readVersion={adapter?.version} role={remote?.role} onAdd={() => setAdding(true)} status={status}
             draftSaving={draftSaving} draftFailure={draftFailure} onReviewPrices={reviewPrices}
-            onEdit={editDraft} onSaved={() => {
+            onEdit={editDraft} onSaveDraft={saveCurrentDraft} onSaved={() => {
               setDraftFailure("");
-              setDraftEdits(previous => { const result = { ...previous }; delete result[scope]; return result; });
+              setDraftBlocked(false);
+              changeDraftEdits(previous => { const result = { ...previous }; delete result[scope]; return result; });
             }} />}
         {tab === "Invoices" && storeId && suppliers.includes(supplier) &&
-          <InvoiceReview key={scope} data={data} store={storeId} supplier={supplier} busy={busy} commit={commit} onStatus={setStatus}
+          <InvoiceReview key={scope} data={data} store={storeId} supplier={supplier} busy={writing} commit={commit} onStatus={setStatus}
             sharedRole={remote?.role} invoiceLinks={remote?.links} onLinkExisting={adapter ? linkInvoice : undefined} />}
         {tab === "Purchase History" && suppliers.includes(supplier) &&
-          <PurchaseHistory key={scope} data={data} store={storeId} supplier={supplier} busy={busy} commit={commit} onStatus={setStatus} />}
+          <PurchaseHistory key={scope} data={data} store={storeId} supplier={supplier} busy={writing} commit={commit} onStatus={setStatus} />}
         {tab === "Stock & Reorder" && suppliers.includes(supplier) &&
-          <StockPlanning key={scope} data={data} store={storeId} supplier={supplier} draft={draft} busy={busy} commit={commit} onStatus={setStatus}
+          <StockPlanning key={scope} data={data} store={storeId} supplier={supplier} draft={draft} busy={writing} commit={commit} onStatus={setStatus}
             onApply={(id, qty) => {
               const product = data.catalog.products.find(p => p.id === id && p.supplier === supplier);
               if (!product || !quantity(qty, stepForProduct(product))) return;
               if (product.inactive) { setStatus("Reactivate this product before adding it to a draft."); return; }
-              setDraftEdits(previous => {
+              changeDraftEdits(previous => {
                 const current = previous[scope] ?? data.draft[scope] ?? emptyDraft();
                 return { ...previous, [scope]: { ...current, lines: { ...current.lines, [id]: { qty, note: current.lines[id]?.note ?? "" } } } };
               });

@@ -20,6 +20,19 @@ export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
 export const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 export const shortText = (value: unknown, limit = 2000): value is string => typeof value === "string" && value.length <= limit;
 
+export function assertDraftExtras(draft: Record<string, unknown>) {
+  if (draft.specialRequest !== undefined && (!object(draft.specialRequest) || !shortText(draft.specialRequest.chinese, 1500) ||
+    !shortText(draft.specialRequest.english, 1500) ||
+    (draft.specialRequest.confirmedEnglish !== undefined && !shortText(draft.specialRequest.confirmedEnglish, 1500)) ||
+    (draft.specialRequest.confirmedChinese !== undefined && !shortText(draft.specialRequest.confirmedChinese, 1500)) ||
+    (draft.specialRequest.position !== undefined && !["items", "end"].includes(String(draft.specialRequest.position))))) throw new Error("Invalid draft special request.");
+  if (draft.orderEmail !== undefined && (!object(draft.orderEmail) || !shortText(draft.orderEmail.key, 200000) ||
+    !object(draft.orderEmail.value) || !shortText(draft.orderEmail.value.subject, 500) || !shortText(draft.orderEmail.value.body, 60000) ||
+    !shortText(draft.orderEmail.value.recipient, 300) || typeof draft.orderEmail.value.includePrices !== "boolean" ||
+    (draft.orderEmail.value.cc !== undefined && !shortText(draft.orderEmail.value.cc, 300)) ||
+    (draft.orderEmail.value.fromEmail !== undefined && !shortText(draft.orderEmail.value.fromEmail, 300)))) throw new Error("Invalid draft email.");
+}
+
 export async function packWorkspace(data: Data, put: (blob: Attachment, name: string) => Promise<Asset>): Promise<WorkspaceManifest> {
   const assets = new Map<string, Asset>();
   const append = async (blob: Attachment, name: string) => {
@@ -91,16 +104,7 @@ export function assertWorkspaceManifest(value: unknown): asserts value is Worksp
     throw new Error("Invalid reference price history.");
   for (const draft of Object.values(state.draft as Record<string, unknown>)) {
     if (!object(draft)) throw new Error("Invalid draft.");
-    if (draft.specialRequest !== undefined && (!object(draft.specialRequest) || !shortText(draft.specialRequest.chinese, 1500) ||
-      !shortText(draft.specialRequest.english, 1500) ||
-      (draft.specialRequest.confirmedEnglish !== undefined && !shortText(draft.specialRequest.confirmedEnglish, 1500)) ||
-      (draft.specialRequest.confirmedChinese !== undefined && !shortText(draft.specialRequest.confirmedChinese, 1500)) ||
-      (draft.specialRequest.position !== undefined && !["items", "end"].includes(String(draft.specialRequest.position))))) throw new Error("Invalid draft special request.");
-    if (draft.orderEmail !== undefined && (!object(draft.orderEmail) || !shortText(draft.orderEmail.key, 200000) ||
-      !object(draft.orderEmail.value) || !shortText(draft.orderEmail.value.subject, 500) || !shortText(draft.orderEmail.value.body, 60000) ||
-      !shortText(draft.orderEmail.value.recipient, 300) || typeof draft.orderEmail.value.includePrices !== "boolean" ||
-      (draft.orderEmail.value.cc !== undefined && !shortText(draft.orderEmail.value.cc, 300)) ||
-      (draft.orderEmail.value.fromEmail !== undefined && !shortText(draft.orderEmail.value.fromEmail, 300)))) throw new Error("Invalid draft email.");
+    assertDraftExtras(draft);
   }
   for (const invoice of state.invoices) {
     if (!object(invoice) || !shortText(invoice.id, 200) || !Array.isArray(invoice.lines) || !Array.isArray(invoice.audit)) throw new Error("Invalid invoice entry.");

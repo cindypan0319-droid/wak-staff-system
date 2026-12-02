@@ -28,7 +28,7 @@ const productPhotos = Object.fromEntries(definitions.map((p,i)=>[p.id,[{id:"phot
 const invoice = {id:"a",store,supplier:"Other supplier",kind:"invoice",against:"",number:"FI-1",file:assets[24].id,
   date:"2026-11-30",category:"Other",currency:"AUD",total:"10",gst:"0",digest:"test-invoice-digest",lines:[],shipping:"0",discount:"0",
   source:"manual",scan:"review",audit:[]};
-let version=1,saves=0,unavailableAsset="";
+let version=1,saves=0,unavailableAsset="",saveDelay=75;
 let manifest={ assets,state:{version,catalog:{products:definitions,sheets:[]},productPhotos,invoicePhotos:{},productDetails:{},
   invoices:[invoice],draft:{},prices:{},aliases:{},methods:{},orders:[],history:[],legacy:[]} };
 const snapshot=()=>({store,version,role:"OWNER",manifest,links:[],schema:"wak-supply-prod-v1"});
@@ -41,7 +41,7 @@ const fixture=createServer(async(req,res)=>{
   if(u.pathname.endsWith("/wak_supply_save")) {
     let body=""; for await(const data of req) body+=data;
     const incoming=JSON.parse(body);
-    await wait(75);
+    await wait(saveDelay);
     if(incoming.p_expected!==version) return reply(409,{code:"40001"});
     manifest=incoming.p_manifest;
     manifest.state.version=++version;
@@ -79,7 +79,8 @@ try{
   let seen=[];
   page.on("request",r=>{
     const url=new URL(r.url());
-    if(url.pathname.startsWith("/api/supply/"))seen.push({kind:url.pathname.split("/").at(-1),method:r.method(),id:url.searchParams.get("id")});
+    if(url.pathname.startsWith("/api/supply/"))seen.push({kind:url.pathname.split("/").at(-1),method:r.method(),id:url.searchParams.get("id"),
+      requestBytes:r.postDataBuffer()?.length??0});
   });
   const run=[];
   const visible=page.getByRole("textbox",{name:"数量：Visible case",exact:true});
@@ -105,14 +106,15 @@ try{
   await page.getByRole("button",{name:"保存草稿",exact:true}).click();
   await page.getByText("草稿已保存。",{exact:true}).waitFor();
   const save={readyMs:Math.round(performance.now()-start),get:seen.filter(x=>x.kind==="access"&&x.method==="GET").length,
-    put:seen.filter(x=>x.kind==="access"&&x.method==="PUT").length,files:seen.filter(x=>x.kind==="file").length};
-  if(!baseline){assert.deepEqual([save.get,save.put,save.files],[0,1,0]);}
+    put:seen.filter(x=>x.kind==="access"&&x.method==="PUT").length,patch:seen.filter(x=>x.kind==="access"&&x.method==="PATCH").length,
+    requestBytes:seen.filter(x=>x.kind==="access").reduce((sum,x)=>sum+x.requestBytes,0),files:seen.filter(x=>x.kind==="file").length};
+  if(!baseline){assert.deepEqual([save.get,save.put,save.patch,save.files],[0,0,1,0]);assert.ok(save.requestBytes<500);}
   assert.equal(saves,1);
   const old=manifest.state.draft['["MOOROOLBARK","Visible supplier"]'].lines["product-0"].qty;
   manifest.state.version=++version;
   await visible.fill("2");
   await page.getByRole("button",{name:"保存草稿",exact:true}).click();
-  await page.getByText(/Save failed.*(?:saved|version)/).waitFor();
+  await page.getByText(/Save failed.*(?:saved|version|其他设备)/).waitFor();
   assert.equal(saves,1);
   assert.equal(old,"1");
   assert.equal(manifest.state.draft['["MOOROOLBARK","Visible supplier"]'].lines["product-0"].qty,old);
@@ -127,6 +129,31 @@ try{
     await visible.waitFor();
     await page.getByRole("button",{name:"查看照片：Visible case",exact:true}).getByText("照片暂不可用",{exact:true}).waitFor();
     assert.equal(await visible.inputValue(),"1");
+
+    // A slow write should not block taps; taps after capture are queued as the next write.
+    const quantityUp=page.getByRole("button",{name:"增加数量：Visible case",exact:true});
+    const firstBatch=page.waitForRequest(r=>r.url().endsWith("/api/supply/access")&&r.method()==="PATCH");
+    saveDelay=2600;
+    const before=saves;
+    await quantityUp.evaluate(button=>{button.click();button.click();});
+    assert.equal(await visible.inputValue(),"3");
+    const request=await firstBatch;
+    const scope='["MOOROOLBARK","Visible supplier"]';
+    assert.equal(request.postDataJSON().drafts[scope].lines["product-0"].qty,"3");
+    await page.getByText("后台保存中，可以继续选商品",{exact:true}).waitFor();
+    const tapped=performance.now();
+    await quantityUp.evaluate(button=>{button.click();button.click();});
+    assert.equal(await visible.inputValue(),"5");
+    const tapMs=Math.round(performance.now()-tapped);
+    assert.equal(saves,before,"quantity changed before the slow server write returned");
+    const secondBatch=page.waitForRequest(r=>r.url().endsWith("/api/supply/access")&&r.method()==="PATCH");
+    saveDelay=75;
+    const next=await secondBatch;
+    assert.equal(next.postDataJSON().drafts[scope].lines["product-0"].qty,"5");
+    await page.getByText("草稿已自动保存。",{exact:true}).waitFor();
+    assert.equal(saves,before+2,"rapid clicks were grouped into two deliberate batches");
+    assert.equal(manifest.state.draft[scope].lines["product-0"].qty,"5");
+    console.log(JSON.stringify({slowWriteMs:2600,tapUpdateMs:tapMs,groupedWrites:2,clicks:4}));
   }
   assert.deepEqual(errorMessages,[]);
   console.log(JSON.stringify({mode:baseline?"before":"after",openAndRefresh:run,save,protectedConcurrentEdit:true}));
