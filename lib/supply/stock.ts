@@ -14,7 +14,7 @@ export { format as stockQty };
 const same = (a: StockItem, b: StockItem) => a.store === b.store && a.productId === b.productId &&
   canonical(a.unit) === canonical(b.unit) && canonical(a.pack) === canonical(b.pack);
 
-export function uniqueOrders(data: Data, store: string, supplier: string) {
+export function uniqueOrders(data: Pick<Data, "orders">, store: string, supplier: string) {
   const seenIds = new Set<string>(), seenNumbers = new Set<string>();
   return data.orders.filter(o => o.store === store && o.supplier === supplier)
     .sort((a, b) => a.at.localeCompare(b.at)).filter(order => {

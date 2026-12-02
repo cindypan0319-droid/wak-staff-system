@@ -6,8 +6,11 @@ import type { ProductPreference } from "./categories";
 export type ProductFrequency = { count: number; count90: number; lastAt: string; lastDate: string };
 export type ProductSort = "frequent" | "recent" | "name";
 
-const byName = (a: Product, b: Product) => a.name.localeCompare(b.name, "en-AU", { sensitivity: "base" }) ||
-  a.code.localeCompare(b.code, "en-AU", { numeric: true }) || a.id.localeCompare(b.id, "en-AU");
+const productNames = new Intl.Collator("en-AU", { sensitivity: "base" });
+const productCodes = new Intl.Collator("en-AU", { numeric: true });
+const productIds = new Intl.Collator("en-AU");
+const byName = (a: Product, b: Product) => productNames.compare(a.name, b.name) ||
+  productCodes.compare(a.code, b.code) || productIds.compare(a.id, b.id);
 
 export function compareProducts(a: Product, b: Product, stat: Map<string, ProductFrequency>, sort: ProductSort,
   preferences?: Record<string, ProductPreference>) {

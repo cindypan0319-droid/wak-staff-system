@@ -84,7 +84,7 @@ export function quantity(value: string, step: string) {
   const amount = decimal(value, 3), increment = decimal(step, 3);
   return amount !== null && increment && amount % increment === 0n ? amount : null;
 }
-export function priceFor(data: Data, store: string, product: Product): Price | null {
+export function priceFor(data: Pick<Data, "prices">, store: string, product: Product): Price | null {
   return data.prices[key(store, product.id)] ?? product.price;
 }
 export function mergeCatalog(previous: Catalog, incoming: Catalog): Catalog {
@@ -129,7 +129,7 @@ function sourcePackKey(product: Product) {
   const containers = label.match(/\b(?:ctn|carton|box|bag|pack|case|packet|pouch|bottle|tub|roll)\b/g) ?? [];
   return key(unit, pack, ...sizes, ...containers);
 }
-export function selectedLines(data: Data, store: string, supplier: string, draft: Draft) {
+export function selectedLines(data: Pick<Data, "catalog" | "prices">, store: string, supplier: string, draft: Pick<Draft, "lines">) {
   return data.catalog.products.filter(p => p.supplier === supplier).flatMap(p => {
     const selection = draft.lines[p.id];
     return selection && selection.qty && decimal(selection.qty, 3) !== 0n

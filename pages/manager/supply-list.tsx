@@ -24,6 +24,7 @@ import { LocalDialog } from "../../components/supply/PhotoGallery";
 import styles from "../../styles/Supply.module.css";
 
 const HOME = "/staff/home";
+const DRAFT_IDLE_SAVE_MS = 3500;
 const PRIMARY_TABS = [["Supply List", "采购清单"], ["Purchase History", "采购记录"], ["Invoices", "发票"]] as const;
 export const getServerSideProps: GetServerSideProps = async ({ req, res }) => {
   res.setHeader("Cache-Control", "private, no-store");
@@ -186,7 +187,8 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
 
   useEffect(() => {
     if (!adapter || !storeId || !hasUnsavedDraft || writing || leaveOpen || draftFailure || draftBlocked) return;
-    const timer = window.setTimeout(() => void saveDraftChanges(draftQueue.current, true), 1050);
+    // Shoppers often pause briefly to scan the next item; batch across those pauses.
+    const timer = window.setTimeout(() => void saveDraftChanges(draftQueue.current, true), DRAFT_IDLE_SAVE_MS);
     return () => window.clearTimeout(timer);
   }, [adapter, storeId, hasUnsavedDraft, writing, leaveOpen, draftFailure, draftBlocked, draftEdits, saveDraftChanges]);
 
@@ -262,7 +264,7 @@ function SupplyWorkspace({ incoming, adapter }: { incoming: Catalog | null; adap
             <button key={name} type="button" aria-current={name === tab ? "page" : undefined} onClick={() => selectTab(name)} disabled={busy}>{label}</button>)}</div>
         </details>
       </nav>
-      {status && <p role="status" className={styles.status}>{status}</p>}
+      {status && <p role="status" className={status === "草稿已自动保存。" ? styles.backgroundSaved : styles.status}>{status}</p>}
       {leaveOpen && <LocalDialog title={hasUnsavedDraft ? "还有未保存的草稿" : writing ? "正在保存采购资料" : "返回首页"} closeLabel="取消" closeDisabled={writing} onClose={() => setLeaveOpen(false)}>
         <p>{hasUnsavedDraft ? "离开前可以保存各供应商的草稿。直接离开只会丢弃还没保存的修改。" : writing ? "请等待保存完成。" : "草稿已保存，可以返回首页。"}</p>
         {leaveError && <p role="alert" className={styles.error}>{leaveError}{status.startsWith("Save failed.") ? ` ${status}` : ""}</p>}
