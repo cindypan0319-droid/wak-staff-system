@@ -9,6 +9,10 @@ import { chromium } from "playwright";
 
 const app = "http://127.0.0.1:4262", backend = "http://127.0.0.1:4263", store = "MOOROOLBARK";
 const baseline = process.env.WAK_PERF_BASELINE === "1";
+const accessOnly = process.env.WAK_PERF_ACCESS_ONLY === "1";
+const touchOnly = process.env.WAK_PERF_TOUCH_ONLY === "1";
+const stress = touchOnly && process.env.WAK_PERF_TOUCH_STRESS === "1";
+const expectIdle = touchOnly && process.env.WAK_PERF_EXPECT_IDLE === "1";
 const wait = ms => new Promise(resolve => setTimeout(resolve,ms));
 const token = "local-perf-owner", single = "local-perf-session";
 const actor = { id:"00000000-0000-4000-8000-000000000001",role:"authenticated",email:"local@example.test",
@@ -25,22 +29,44 @@ const definitions = Array.from({length:12},(_,i)=>({ id:"product-"+i,supplier:i?
   price:{amount:"20",currency:"AUD",basis:"net",effective:null},issues:[],source:[] }));
 const productPhotos = Object.fromEntries(definitions.map((p,i)=>[p.id,[{id:"photo-"+i,name:"Local cover "+i,rotation:0,digest:"fixture",
   image:assets[i*2].id,thumb:assets[i*2+1].id }]]));
+if (touchOnly) {
+  for (let i=1;i<=48;i++) definitions.push({ ...definitions[0], id:`touch-${i}`, name:`Other case ${String(i).padStart(2,"0")}`, code:`TOUCH-${i}` });
+}
 const invoice = {id:"a",store,supplier:"Other supplier",kind:"invoice",against:"",number:"FI-1",file:assets[24].id,
   date:"2026-11-30",category:"Other",currency:"AUD",total:"10",gst:"0",digest:"test-invoice-digest",lines:[],shipping:"0",discount:"0",
   source:"manual",scan:"review",audit:[]};
-let version=1,saves=0,unavailableAsset="",saveDelay=75;
+let version=1,saves=0,unavailableAsset="",saveDelay=75,holdSave=false,releaseSave;
+let releaseAppProfile, releaseWorkspace, activeCheckAnswered=false;
+const appProfileGate=accessOnly?new Promise(resolve=>{releaseAppProfile=resolve;}):null;
+const workspaceGate=accessOnly?new Promise(resolve=>{releaseWorkspace=resolve;}):null;
 let manifest={ assets,state:{version,catalog:{products:definitions,sheets:[]},productPhotos,invoicePhotos:{},productDetails:{},
   invoices:[invoice],draft:{},prices:{},aliases:{},methods:{},orders:[],history:[],legacy:[]} };
+if(stress){
+  const at=Date.now()-86400000;
+  manifest.state.orders=Array.from({length:420},(_,i)=>({id:"previous-"+i,store,supplier:"Visible supplier",
+    at:new Date(at-i*14400000).toISOString(),number:"PREVIOUS-"+i,note:"",
+    lines:Array.from({length:8},(_,j)=>({id:`touch-${((i+j)%48)+1}`,qty:"1"}))}));
+}
 const snapshot=()=>({store,version,role:"OWNER",manifest,links:[],schema:"wak-supply-prod-v1"});
 const fixture=createServer(async(req,res)=>{
   const u=new URL(req.url,backend);
+  res.setHeader("Access-Control-Allow-Origin",app);
+  res.setHeader("Access-Control-Allow-Headers","*");
+  if(req.method==="OPTIONS") return res.writeHead(204).end();
   const reply=(s,data)=>res.writeHead(s,{"Content-Type":"application/json"}).end(JSON.stringify(data));
   if(u.pathname==="/auth/v1/user") return reply(200,actor);
-  if(u.pathname==="/rest/v1/profiles") return reply(200,req.headers.accept?.includes("vnd.pgrst.object")?profile:[profile]);
-  if(u.pathname.endsWith("/wak_supply_read")) { await wait(75);return reply(200,snapshot()); }
+  if(u.pathname==="/rest/v1/profiles") {
+    if(appProfileGate&&u.searchParams.get("select")==="is_active"){
+      await appProfileGate;
+      activeCheckAnswered=true;
+    }
+    return reply(200,req.headers.accept?.includes("vnd.pgrst.object")?profile:[profile]);
+  }
+  if(u.pathname.endsWith("/wak_supply_read")) { await workspaceGate;await wait(75);return reply(200,snapshot()); }
   if(u.pathname.endsWith("/wak_supply_save")) {
     let body=""; for await(const data of req) body+=data;
     const incoming=JSON.parse(body);
+    if(holdSave) await new Promise(resolve=>{releaseSave=resolve;});
     await wait(saveDelay);
     if(incoming.p_expected!==version) return reply(409,{code:"40001"});
     manifest=incoming.p_manifest;
@@ -67,13 +93,23 @@ let browser;
 try{
   for(let i=0;i<60;i++){try{if((await fetch(app+"/manager/supply-list")).ok)break;}catch{} if(i===59)throw new Error("Local app not ready");await wait(200);}
   browser=await chromium.launch({channel:"msedge",headless:true});
-  const context=await browser.newContext({viewport:{width:1200,height:900},acceptDownloads:true});
+  const context=await browser.newContext({viewport:touchOnly?{width:390,height:844}:{width:1200,height:900},
+    hasTouch:touchOnly,isMobile:touchOnly,acceptDownloads:true});
   await context.addInitScript(({token,actor,single})=>{
     localStorage.setItem("sb-127-auth-token",JSON.stringify({access_token:token,refresh_token:"test",token_type:"bearer",
       expires_at:Math.floor(Date.now()/1000)+86400,expires_in:86400,user:actor}));
     localStorage.setItem("wak_single_login_token",single);
   },{token,actor,single});
   const page=await context.newPage();
+  if(stress){
+    const session=await context.newCDPSession(page);
+    await session.send("Emulation.setCPUThrottlingRate",{rate:5});
+    await page.addInitScript(()=>{
+      window.wakLongTasks=[];
+      new PerformanceObserver(list=>window.wakLongTasks.push(...list.getEntries().map(e=>({at:e.startTime,duration:e.duration}))))
+        .observe({type:"longtask",buffered:true});
+    });
+  }
   const errorMessages=[];
   page.on("pageerror",e=>errorMessages.push(e.message));
   let seen=[];
@@ -84,6 +120,79 @@ try{
   });
   const run=[];
   const visible=page.getByRole("textbox",{name:"数量：Visible case",exact:true});
+  if(accessOnly){
+    const appProfile=page.waitForRequest(r=>{
+      const url=new URL(r.url());
+      return r.method()==="GET"&&url.pathname==="/rest/v1/profiles"&&url.searchParams.get("select")==="is_active";
+    });
+    const read=page.waitForRequest(r=>r.url().endsWith("/api/supply/access")&&r.method()==="GET");
+    const start=performance.now();
+    const html=await page.goto(app+"/manager/supply-list",{waitUntil:"commit"});
+    assert.match(await html.text(),/正在打开采购清单/,"the neutral shell must be in the first HTML response");
+    await page.getByText("正在打开采购清单…",{exact:true}).waitFor();
+    await Promise.all([appProfile,read]);
+    assert.equal(await visible.count(),0,"no product data or controls before the protected read completes");
+    assert.equal(seen.filter(x=>x.kind==="file").length,0,"no private photos requested before authorization");
+    releaseWorkspace();
+    await visible.waitFor();
+    const readyMs=Math.round(performance.now()-start);
+    assert.equal(activeCheckAnswered,false,"the separate global profile request must not block the workspace");
+    assert.equal(seen.filter(x=>x.kind==="access"&&x.method==="GET").length,1);
+    releaseAppProfile();
+    await wait(250);
+    assert.equal(seen.filter(x=>x.kind==="access"&&x.method==="GET").length,1,"finishing the global check must not remount the workspace");
+    assert.ok(await visible.isVisible());
+    assert.deepEqual(errorMessages,[]);
+    console.log(JSON.stringify({protectedWorkspaceReadyMs:readyMs,readyWhileGlobalCheckPending:true,privateBeforeAuthorization:true,protectedGets:1}));
+  } else if(touchOnly){
+    await page.goto(app+"/manager/supply-list");
+    await visible.waitFor();
+    const started=await page.evaluate(()=>performance.now());
+    holdSave=true;
+    const sent = page.waitForRequest(r=>r.url().endsWith("/api/supply/access")&&r.method()==="PATCH");
+    const first = page.getByRole("button",{name:"增加数量：Visible case",exact:true});
+    await first.tap();
+    assert.equal(await visible.inputValue(),"1");
+    if(expectIdle) {
+      await wait(1600);
+      assert.ok(!seen.some(x=>x.kind==="access"&&x.method==="PATCH"),"a natural shopping pause should not start a new write");
+      await first.tap();
+      assert.equal(await visible.inputValue(),"2");
+    }
+    const expectedFinal=expectIdle?"3":"2";
+    const request=await sent;
+    const next=page.getByRole("button",{name:"增加数量：Other case 01",exact:true});
+    const tapped=performance.now();
+    await next.tap({timeout:3000});
+    assert.equal(await page.getByRole("textbox",{name:"数量：Other case 01",exact:true}).inputValue(),"1");
+    const touchMs=Math.round(performance.now()-tapped);
+    assert.equal(saves,0,"the write remains unsettled after native touch");
+    await page.getByRole("button",{name:/^查看清单 · 已选 2 项/}).tap({timeout:1300});
+    const sheet=page.getByRole("dialog",{name:/^采购草稿/});
+    await sheet.getByText("后台保存中，可以继续选商品",{exact:true}).waitFor();
+    const locking={
+      save:await sheet.getByRole("button",{name:"正在保存…",exact:true}).isDisabled(),
+      email:await sheet.getByRole("button",{name:"生成订购邮件",exact:true}).isDisabled(),
+      close:await sheet.getByRole("button",{name:"收起",exact:true}).isDisabled(),
+    };
+    await sheet.getByRole("button",{name:"收起",exact:true}).tap({timeout:1300});
+    await first.tap({timeout:1300});
+    assert.equal(await visible.inputValue(),expectedFinal);
+    assert.equal(saves,0);
+    const position=()=>first.evaluate(el=>Math.round(el.getBoundingClientRect().top+window.scrollY));
+    const beforeToast=await position();
+    const response=request.response();
+    holdSave=false; releaseSave?.();
+    assert.equal((await response).status(),200);
+    await page.getByText("草稿已自动保存。",{exact:true}).waitFor();
+    assert.equal(saves,2);
+    assert.equal(manifest.state.draft['["MOOROOLBARK","Visible supplier"]'].lines["product-0"].qty,expectedFinal);
+    const layoutShift=(await position())-beforeToast;
+    if(expectIdle) assert.equal(layoutShift,0,"background feedback must not move the product list");
+    assert.deepEqual(errorMessages,[]);
+    const longTasks=stress?await page.evaluate(s=>window.wakLongTasks.filter(e=>e.at>=s).map(e=>Math.round(e.duration)),started):[];
+    console.log(JSON.stringify({mobileTouchWhileWriting:true,touchMs,fixtureProducts:49,fixtureOrders:stress?420:0,locking,writes:saves,layoutShift,longTasks}));
+  } else {
   for(let i=0;i<3;i++){
     seen=[];
     const started=performance.now();
@@ -157,7 +266,11 @@ try{
   }
   assert.deepEqual(errorMessages,[]);
   console.log(JSON.stringify({mode:baseline?"before":"after",openAndRefresh:run,save,protectedConcurrentEdit:true}));
+  }
 }finally{
+  releaseAppProfile?.();
+  releaseWorkspace?.();
+  releaseSave?.();
   await browser?.close();
   server.kill();
   fixture.close();

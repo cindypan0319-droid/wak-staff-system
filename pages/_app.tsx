@@ -5,14 +5,18 @@ import { supabase } from "../lib/supabaseClient";
 import Head from "next/head";
 import AutoLogout from "../components/AutoLogout";
 
-export default function App({ Component, pageProps }: AppProps) {
+export default function App({ Component, pageProps, router }: AppProps) {
   if (process.env.NODE_ENV === "development" && pageProps.supplierLocalDemo === true) {
     return <Component {...pageProps} />;
   }
-  return <AuthenticatedApp Component={Component} pageProps={pageProps} />;
+  // This page renders a public shell; its own API verifies the user, role and store before returning data.
+  const protectedSupply = router.pathname === "/manager/supply-list" && pageProps.shared === true;
+  return <AuthenticatedApp Component={Component} pageProps={pageProps} protectedSupply={protectedSupply} />;
 }
 
-function AuthenticatedApp({ Component, pageProps }: Pick<AppProps, "Component" | "pageProps">) {
+function AuthenticatedApp({ Component, pageProps, protectedSupply }: Pick<AppProps, "Component" | "pageProps"> & {
+  protectedSupply: boolean;
+}) {
   const [checking, setChecking] = useState(true);
 
   useEffect(() => {
@@ -125,7 +129,7 @@ function AuthenticatedApp({ Component, pageProps }: Pick<AppProps, "Component" |
   }, []);
 
   // Small loading screen to avoid flicker
-  if (checking) {
+  if (checking && !protectedSupply) {
     return (
       <>
         <Head>
@@ -167,7 +171,7 @@ function AuthenticatedApp({ Component, pageProps }: Pick<AppProps, "Component" |
         <link rel="apple-touch-icon" href="/icon-192.png" />
       </Head>
 
-      <AutoLogout />
+      {!checking && <AutoLogout />}
       <Component {...pageProps} />
     </>
   );

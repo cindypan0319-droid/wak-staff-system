@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Product } from "../../lib/supply/catalog";
 import { decimal, decimalText, emptyDraft, estimate, key, lineSubtotal, money, priceFor, quantity, selectedLines, snapshot, type Data, type Draft } from "../../lib/supply/model";
 import { deliveryCutoffAt, minimumOrderBlocks, orderRuleMessages, requestedDeliveryIssue, supplierOrderingContact } from "../../lib/supply/delivery";
 import { load } from "../../lib/supply/local-store";
 import { emailCopiesValid, emailFingerprint, insertEmailRequest, makeOrderEmail, missingEmailDetails, orderEmailItems, orderReference, templateAddressValid,
   type OrderEmailSnapshot } from "../../lib/supply/order-email";
-import { categoryLabel, catalogueCategories, effectiveCategory, groupCategories, type ProductCategory, type ProductPreference } from "../../lib/supply/categories";
+import { catalogueCategories, effectiveCategory, groupCategories, type ProductCategory, type ProductPreference } from "../../lib/supply/categories";
 import { compareProducts, purchaseFrequency, type ProductSort } from "../../lib/supply/frequency";
 import { uniqueOrders } from "../../lib/supply/stock";
 import { SupplierRules } from "./SupplierRules";
@@ -62,32 +62,48 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     narrowScreen.addEventListener("change", updateWidth);
     return () => narrowScreen.removeEventListener("change", updateWidth);
   }, []);
-  const selected = selectedLines(data, store, supplier, draft);
-  const totals = estimate(selected);
-  const preferences = data.productPreferences;
-  const categoryFor = (p: Product) => effectiveCategory(p, preferences?.[p.id], data.productCategories);
-  const labelFor = (id: ProductCategory, english = false) => categoryLabel(id, data.productCategories, english);
-  const allSupplierProducts = data.catalog.products.filter(p => p.supplier === supplier);
-  const supplierProducts = allSupplierProducts.filter(p => !p.inactive);
+  const { catalog, prices, orders, productCategories, productDetails, productPreferences: preferences } = data;
+  const lines = draft.lines;
+  const selected = useMemo(() => selectedLines({ catalog, prices }, store, supplier, { lines }), [catalog, prices, store, supplier, lines]);
+  const totals = useMemo(() => estimate(selected), [selected]);
+  const allSupplierProducts = useMemo(() => catalog.products.filter(p => p.supplier === supplier), [catalog, supplier]);
+  const supplierProducts = useMemo(() => allSupplierProducts.filter(p => !p.inactive), [allSupplierProducts]);
+  const productCategoriesById = useMemo(() => new Map(allSupplierProducts.map(p =>
+    [p.id, effectiveCategory(p, preferences?.[p.id], productCategories)])), [allSupplierProducts, preferences, productCategories]);
+  const categoryFor = useCallback((p: Product) => productCategoriesById.get(p.id) ?? "uncategorized", [productCategoriesById]);
+  const categoriesWithArchive = useMemo(() => catalogueCategories(productCategories, true), [productCategories]);
+  const labelFor = (id: ProductCategory, english = false) => {
+    const row = categoriesWithArchive.find(category => category.id === id);
+    return (english ? row?.name : row?.label) ?? (english ? "Uncategorized" : "待分类");
+  };
   const editingProduct = allSupplierProducts.find(product => product.id === editor?.id);
   const priceProduct = allSupplierProducts.find(product => product.id === priceEdit?.productId);
   const canReviewPrices = !shared || role === "OWNER";
   const viewedProduct = allSupplierProducts.find(product => product.id === detailsId);
-  const availableCategories = new Set(supplierProducts.map(categoryFor));
+  const availableCategories = useMemo(() => new Set(supplierProducts.map(categoryFor)), [supplierProducts, categoryFor]);
   const activeCategory = categoryFilter === "all" || availableCategories.has(categoryFilter) ? categoryFilter : "all";
-  const stats = purchaseFrequency(uniqueOrders(data, store, supplier), localTime, period);
-  const picked = new Set(selected.map(line => line.id));
-  const products = supplierProducts.filter(p => (!only || picked.has(p.id)) &&
-    (!favoritesOnly || preferences?.[p.id]?.favorite) &&
-    (activeCategory === "all" || categoryFor(p) === activeCategory) &&
-    [p.name, p.description, p.code, p.unit, p.pack, data.productDetails?.[p.id]?.alias, data.productDetails?.[p.id]?.note]
-      .join(" ").normalize("NFKC").toLowerCase().includes(query.normalize("NFKC").trim().toLowerCase()));
-  const frequent = sort === "frequent" ? products.filter(p => !!stats.get(p.id)?.count90)
-    .sort((a, b) => compareProducts(a, b, stats, "frequent")).slice(0, 6) : [];
-  const frequentIds = new Set(frequent.map(product => product.id));
-  const productGroups = groupCategories(products.filter(product => !frequentIds.has(product.id))
-    .sort((a, b) => compareProducts(a, b, stats, sort, preferences)), categoryFor, data.productCategories);
-  const selectedGroups = groupCategories(selected.slice().sort((a, b) => compareProducts(a, b, stats, "name")), categoryFor, data.productCategories);
+  const matchingOrders = useMemo(() => uniqueOrders({ orders }, store, supplier), [orders, store, supplier]);
+  const stats = useMemo(() => purchaseFrequency(matchingOrders, localTime, period), [matchingOrders, localTime, period]);
+  const searchRows = useMemo(() => supplierProducts.map(product => ({
+    product, text: [product.name, product.description, product.code, product.unit, product.pack,
+      productDetails?.[product.id]?.alias, productDetails?.[product.id]?.note].join(" ").normalize("NFKC").toLowerCase(),
+  })), [supplierProducts, productDetails]);
+  const onlyPicked = only ? selected : undefined;
+  const { products, frequent, productGroups } = useMemo(() => {
+    const picked = onlyPicked ? new Set(onlyPicked.map(line => line.id)) : undefined;
+    const search = query.normalize("NFKC").trim().toLowerCase();
+    const products = searchRows.filter(({ product, text }) => (!picked || picked.has(product.id)) &&
+      (!favoritesOnly || preferences?.[product.id]?.favorite) &&
+      (activeCategory === "all" || categoryFor(product) === activeCategory) && text.includes(search)).map(row => row.product);
+    const frequent = sort === "frequent" ? products.filter(p => !!stats.get(p.id)?.count90)
+      .sort((a, b) => compareProducts(a, b, stats, "frequent")).slice(0, 6) : [];
+    const frequentIds = new Set(frequent.map(product => product.id));
+    const productGroups = groupCategories(products.filter(product => !frequentIds.has(product.id))
+      .sort((a, b) => compareProducts(a, b, stats, sort, preferences)), categoryFor, productCategories);
+    return { products, frequent, productGroups };
+  }, [onlyPicked, query, searchRows, favoritesOnly, preferences, activeCategory, categoryFor, sort, stats, productCategories]);
+  const selectedGroups = useMemo(() => groupCategories(selected.slice().sort((a, b) => compareProducts(a, b, stats, "name")),
+    categoryFor, productCategories), [selected, stats, categoryFor, productCategories]);
   const invalid = selected.some(p => !quantity(p.qty, p.step));
   const hasInactive = selected.some(p => p.inactive);
   const savedMethod = data.methods[methodKey];
@@ -284,7 +300,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     <p className={styles.draftStatus} aria-live="polite">{draftSaving ? "后台保存中，可以继续选商品" : draftFailure && dirty ? "保存失败 · 修改仍在此处" :
       dirty ? shared ? "有修改，等待自动保存" : "有未保存的修改" : data.draft[scope] ? "草稿已保存" : "尚未保存草稿"}</p>
     {draftFailure && dirty && <p className={styles.ruleWarning} role="status">{draftFailure}</p>}
-    {narrow && status && <p role="status" className={styles.status}>{status}</p>}
+    {narrow && status && status !== "草稿已自动保存。" && <p role="status" className={styles.status}>{status}</p>}
     {!selected.length && <p>还没有选商品。</p>}
     <fieldset className={styles.draftItems} disabled={busy}>
       {selectedGroups.map(({ category, items }) => <section aria-label={labelFor(category)} key={category}>
@@ -434,7 +450,7 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
           <input type="search" aria-label="搜索商品" value={query} placeholder="搜索商品名、别名、编码或备注" onChange={e => setQuery(e.target.value)} />
           <select aria-label="按分类筛选" value={activeCategory} onChange={e => setCategoryFilter(e.target.value as typeof categoryFilter)}>
             <option value="all">全部分类</option>
-            {catalogueCategories(data.productCategories).filter(row => availableCategories.has(row.id)).map(row =>
+            {categoriesWithArchive.filter(row => !row.archived && availableCategories.has(row.id)).map(row =>
               <option key={row.id} value={row.id}>{row.label}</option>)}
           </select>
         </div>
@@ -467,7 +483,8 @@ export function SupplyOrder({ data, store, supplier, draft, dirty, busy, commit,
     </div>
     <div className={styles.mobileDraftBar}>
       {cutoffNotice && <p>{cutoffNotice}</p>}
-      <button className={styles.primary} type="button" onClick={() => setDraftOpen(true)}>查看清单 · 已选 {selected.length} 项{dirty && <small> · 未保存</small>}</button>
+      <button className={styles.primary} type="button" onClick={() => setDraftOpen(true)}>查看清单 · 已选 {selected.length} 项{dirty &&
+        <small> · {draftFailure ? "未同步" : shared ? "待同步" : "未保存"}</small>}</button>
     </div>
     {narrow && draftOpen && <LocalDialog title={`采购草稿 · 已选 ${selected.length} 项`} closeLabel="收起" className={styles.draftSheet}
       onClose={() => setDraftOpen(false)}>

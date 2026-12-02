@@ -56,8 +56,16 @@
 @media (max-width: 24rem) { .productInfo { grid-template-columns: minmax(0, 6rem) minmax(0, 1fr); } }
 
 /* Procurement workspace: keep catalog and draft side by side, with one mobile sheet. */
+.backgroundSaved { position: fixed; z-index: 4; bottom: 1rem; inset-inline-end: 1rem; margin: 0; padding: .4rem .7rem; pointer-events: none;
+  font-size: .85rem; border: 1px solid #d9e7ef; border-radius: .5rem; background: #f1f8fc; color: #27425d; }
+@media (max-width: 54rem) { .backgroundSaved { bottom: calc(4.5rem + env(safe-area-inset-bottom)); } }
 .workspaceHeader { display: flex; gap: .5rem 1rem; align-items: center; justify-content: space-between; margin-bottom: .6rem; }
 .workspaceHeader h1 { margin-bottom: 0; }
+.accessPending { color: #4b5563; font-size: .94rem; }
+.accessPlaceholder { display: grid; gap: .85rem; }
+.accessPlaceholder span { width: 75%; height: .7rem; border-radius: .35rem; background: #e8edf3; }
+.accessPlaceholder span:nth-child(2) { width: 56%; }
+.accessPlaceholder span:nth-child(3) { width: 68%; }
 .backHome { display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0 .75rem; color: #184a82; font-weight: 700; white-space: nowrap; text-decoration: none; border: 1px solid #c5d3e3; border-radius: .5rem; background: #fff; }
 .backHome:hover { background: #edf4fe; }
 .workspaceTabs { gap: .35rem; margin-bottom: .75rem; }
