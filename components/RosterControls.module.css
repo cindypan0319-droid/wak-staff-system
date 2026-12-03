@@ -80,6 +80,18 @@
 .clockTextButton:focus-visible, .clockDetail summary:focus-visible, .clockPick input:focus-visible { outline: 2px solid #1e5a9e; outline-offset: 2px; }
 .clockFilters select { min-height: 44px; border: 1px solid #c8d5e4; border-radius: 9px; color: #1e4b7d; background: white; font: inherit; }
 .clockCompactNav { display: none; }
+.rosterPayrollSummary { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; color: #274970; }
+.rosterInlineSummary { margin-top: 5px; color: #46576d; font-size: .8rem; font-variant-numeric: tabular-nums; }
+.rosterInlineSummary small { font-size: inherit; color: #596a7f; }
+.rosterPersonTotal { display: grid; gap: 2px; font-size: .87rem; font-variant-numeric: tabular-nums; color: #274970; }
+.rosterPersonTotal > :first-child { font-weight: 750; color: #17243a; }
+.rosterUnavailable { display: grid; gap: 3px; width: 100%; min-height: 36px; text-align: left; font: inherit;
+  font-size: .78rem; font-weight: 700; cursor: pointer; }
+.rosterUnavailable:focus-visible, .rosterSalesDetails > summary:focus-visible { outline: 2px solid #1e5a9e; outline-offset: 2px; }
+.rosterSalesDetails { margin-top: 8px; }
+.rosterSalesDetails > summary { color: #1e5a9e; cursor: pointer; }
+.rosterSalesList { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 8px; padding: 0; list-style: none; }
+.rosterSalesList li { display: grid; gap: 3px; padding: 8px; border-radius: 8px; background: #f5f7fa; color: #46576d; font-size: .8rem; }
 @media (max-width: 460px) {
   .clockFilters button { white-space: nowrap; font-size: .88rem; }
   .clockFilters input[type=date] { width: 8.25rem; font-size: .88rem; }
