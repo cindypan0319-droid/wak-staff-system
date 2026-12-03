@@ -43,6 +43,7 @@ const history = [];
 const staffingRows = [];
 const manualRows = [];
 const writes = [];
+let failRosterApprovalOnce = false;
 let seq = 10;
 const fixture = createServer(async (req, res) => {
   const url = new URL(req.url, backend);
@@ -90,9 +91,20 @@ const fixture = createServer(async (req, res) => {
       if (body.p_id) {
         const row = manualRows.find(record => record.id === body.p_id);
         if (!row || row.version_id !== body.p_version) return reply(409, { message: "MANUAL_VERSION_CONFLICT" });
-        Object.assign(row, { status: "READY", payable_start_at: row.actual_start_at, payable_end_at: row.actual_end_at,
+        if (failRosterApprovalOnce && row.matched_shift_id != null) {
+          failRosterApprovalOnce = false;
+          return reply(500, { message: "Fixture interrupted approval" });
+        }
+        const plan = shifts.find(s => s.id === row.matched_shift_id);
+        const payableEnd = new Date(Date.parse(row.actual_end_at) - (plan?.break_minutes ?? 0) * 60000).toISOString();
+        Object.assign(row, { status: "READY", payable_start_at: row.actual_start_at, payable_end_at: payableEnd,
           reviewed_at: new Date().toISOString(), reviewed_by: body.p_actor, version_id: seq++ });
         return reply(200, row.id);
+      }
+      if (body.p_shift && clocks.some(clock => clock.staff_id === body.p_staff &&
+        Date.parse(clock.clock_in_at) < Date.parse(body.p_end) &&
+        (!clock.clock_out_at || Date.parse(clock.clock_out_at) > Date.parse(body.p_start)))) {
+        return reply(409, { message: "MANUAL_CLOCK_OVERLAP" });
       }
       const prior = manualRows.find(row => row.staff_id === body.p_staff && row.actual_start_at === body.p_start &&
         row.actual_end_at === body.p_end && row.matched_shift_id === body.p_shift);
@@ -235,22 +247,25 @@ try {
   const clock = await pageFor(alex, 390, "/manager/clock-adjustment?date=" + date);
   const summary = clock.getByRole("region", { name: "Summary" });
   await clock.getByRole("heading", { name: "Clock Adjustment" }).waitFor();
+  await summary.waitFor();
+  assert.equal(await summary.locator("details").evaluate(el => el.open), false);
+  const counts = pattern => summary.getByText(pattern).waitFor({ state: "attached" });
   assert.equal(await button(clock, "Add Shift").count(), 0);
-  await summary.getByText("1 clock record · 0 manual records", { exact: true }).waitFor();
+  await counts(/1 clock record · 0 manual records/);
   await button(clock, "Payroll Week").click();
-  await summary.getByText("2 clock records · 0 manual records", { exact: true }).waitFor();
+  await counts(/2 clock records · 0 manual records/);
   await clock.getByText(/Thursday.*19 November 2026.*Wednesday.*25 November 2026/).waitFor();
   await shot(clock, "09-mobile-clock-week");
   await button(clock, "Previous Week").click();
-  await summary.getByText("0 clock records · 0 manual records", { exact: true }).waitFor();
+  await counts(/0 clock records · 0 manual records/);
   await button(clock, "Next Week").click();
-  await summary.getByText("2 clock records · 0 manual records", { exact: true }).waitFor();
+  await counts(/2 clock records · 0 manual records/);
   await button(clock, "Custom Range").click();
   await clock.getByLabel("Start Date").fill("2026-11-20");
   await clock.getByLabel("End Date").fill("2026-11-25");
-  await summary.getByText("2 clock records · 0 manual records", { exact: true }).waitFor();
+  await counts(/2 clock records · 0 manual records/);
   await clock.getByLabel("Employee Filter").selectOption(jamie.id);
-  await summary.getByText("0 clock records · 0 manual records", { exact: true }).waitFor();
+  await counts(/0 clock records · 0 manual records/);
   await button(clock, "Add Work Record").click();
   const work = clock.getByRole("dialog", { name: "Add Work Record" });
   assert.equal(await work.getByLabel("Work date (Melbourne)").inputValue(), date);
@@ -262,6 +277,7 @@ try {
   await clock.getByText("Needs review · not included in payroll", { exact: true }).waitFor();
   assert.equal(manualRows.length, 1);
   assert.equal(await summary.getByText("0.00h", { exact: true }).count(), 1);
+  await summary.getByText("Payroll estimate", { exact: true }).click();
   clock.once("dialog", dialog => dialog.accept());
   await button(clock, "Approve Work Record").click();
   await summary.getByText("4.00h", { exact: true }).waitFor();
@@ -272,11 +288,22 @@ try {
   const clockDesktop = await pageFor(alex, 1366, "/manager/clock-adjustment?date=2026-11-25");
   await clockDesktop.getByText("Approved · 4.00h", { exact: true }).waitFor();
   await shot(clockDesktop, "08-desktop-clock");
-  const staffPayroll = await pageFor(alex, 1366, "/owner/staff-summary");
-  await staffPayroll.locator('input[type="date"]').first().fill("2026-11-25");
-  await staffPayroll.locator('input[type="date"]').nth(1).fill("2026-11-25");
-  await button(staffPayroll, "Apply").click();
+  await clockDesktop.getByRole("link", { name: "Owner payroll review" }).click();
+  const staffPayroll = clockDesktop;
   await staffPayroll.getByText("$96.00", { exact: true }).first().waitFor();
+  const review = staffPayroll.getByRole("region", { name: "Unrostered device clocks" });
+  await review.getByText(/Sam \(demo\)/).waitFor();
+  assert.equal(await review.getByText(/Jamie/).count(), 0);
+  const beforeReview = JSON.stringify([shifts, clocks, manualRows, writes]);
+  assert.equal(await button(review, "Include in report").isDisabled(), true);
+  await review.getByLabel("Unpaid break minutes").fill("0");
+  await review.getByLabel("Hourly rate (AUD)").fill("24");
+  await button(review, "Include in report").click();
+  await review.getByText("Included: 4.00h · $96.00").waitFor();
+  await staffPayroll.getByText("$192.00", { exact: true }).waitFor();
+  await button(review, "Remove from report").click();
+  await staffPayroll.getByText("$96.00", { exact: true }).first().waitFor();
+  assert.equal(JSON.stringify([shifts, clocks, manualRows, writes]), beforeReview);
 
   async function api(actor, url, values, method = "POST") {
     return fetch(app + "/api/manager/" + url, { method, headers: {
@@ -313,8 +340,51 @@ try {
   assert.match(await (await api(alex, "roster-shifts", { ...cover, coverShiftId: undefined,
     shiftId: child.id, expected: child, end: "19:30" }, "PATCH")).text(), /cover relationship/);
   assert.ok(!writes.some(write => write.table === "time_clock"));
+
+  // Two missing clocks can be approved from one mobile confirmation; the displayed roster
+  // break survives in payable time and approved rows never create a new clock or shift.
+  const reviewPage = await pageFor(alex, 375, "/manager/clock-adjustment?date=" + date);
+  const needs = reviewPage.getByRole("region", { name: "Needs attention" });
+  await needs.getByRole("checkbox").first().waitFor();
+  assert(await reviewPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const rosterBefore = JSON.stringify(shifts), clocksBefore = JSON.stringify(clocks);
+  await needs.getByRole("checkbox", { name: /Sam \(demo\)/ }).check();
+  await needs.getByRole("checkbox", { name: /Jamie \(demo\).*17:00/ }).check();
+  await shot(reviewPage, "10-mobile-confirm-roster");
+  reviewPage.once("dialog", dialog => dialog.dismiss());
+  await button(needs, "Confirm 2 as rostered").click();
+  assert.equal(manualRows.length, 1);
+  reviewPage.once("dialog", dialog => dialog.accept());
+  await button(needs, "Confirm 2 as rostered").click();
+  await reviewPage.getByText("2 shifts confirmed as worked.", { exact: true }).waitFor();
+  await reviewPage.getByText("Approved · 3.75h", { exact: true }).waitFor();
+  assert.equal(manualRows.filter(r => [2, 3].includes(r.matched_shift_id) && r.status === "READY").length, 2);
+  assert.equal(JSON.stringify(shifts), rosterBefore);
+  assert.equal(JSON.stringify(clocks), clocksBefore);
+  assert.equal(await needs.getByRole("checkbox", { name: /Sam \(demo\)/ }).count(), 0);
+  const selected = ({ id, staff_id, shift_start, shift_end, break_minutes, hourly_rate }) =>
+    ({ id, staff_id, shift_start, shift_end, break_minutes, hourly_rate });
+  const selected2 = selected(shifts.find(row => row.id === 2));
+  const retryAttendance = await api(alex, "manual-work", { action: "confirm_roster", shifts: [selected2] });
+  assert.equal((await retryAttendance.json()).results[0].status, "confirmed");
+  assert.equal(manualRows.filter(r => r.matched_shift_id === 2).length, 1);
+  const deviceClock = await api(alex, "manual-work", { action: "confirm_roster", shifts: [selected(first)] });
+  assert.match((await deviceClock.json()).results[0].message, /device clock overlaps/);
+  const stale = await api(alex, "manual-work", { action: "confirm_roster", shifts: [{ ...selected2, break_minutes: 0 }] });
+  assert.match((await stale.json()).results[0].message, /roster changed/);
+  const coverAttendance = await api(alex, "manual-work", { action: "confirm_roster", shifts: [selected(child)] });
+  assert.match((await coverAttendance.json()).results[0].message, /cover/);
+  assert.equal((await api(jamie, "manual-work", { action: "confirm_roster", shifts: [selected2] })).status, 403);
+  failRosterApprovalOnce = true;
+  const selected4 = selected(shifts.find(row => row.id === 4));
+  const partial = await api(alex, "manual-work", { action: "confirm_roster", shifts: [selected4] });
+  assert.match((await partial.json()).results[0].message, /awaiting approval/);
+  assert.equal(manualRows.find(r => r.matched_shift_id === 4).status, "NEEDS_REVIEW");
+  const recovered = await api(alex, "manual-work", { action: "confirm_roster", shifts: [selected4] });
+  assert.equal((await recovered.json()).results[0].status, "confirmed");
+  assert.equal(manualRows.filter(r => r.matched_shift_id === 4 && r.status === "READY").length, 1);
   assert.deepEqual(errors, []);
-  console.log("Browser checks: roster presets, responsive layouts, staffing cross-session, unavailable, payroll range, manual approval, permissions and cover protection.");
+  console.log("Browser checks: roster, mobile, role and cover protection, payroll review, batch roster attendance, stale records, retries and no duplicate clocks or shifts.");
 } finally {
   await browser?.close();
   server.kill();

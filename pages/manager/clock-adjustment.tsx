@@ -5,6 +5,7 @@ import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
 import { clockDates, isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterInstant, shiftRosterDate, type ClockDateMode } from "../../lib/rosterCalendar";
 import { workRangesOverlap } from "../../lib/rosterAvailability";
 import { changeManualWork, hasClockConflict, loadManualWork, manualPay, type ManualWork } from "../../lib/manualWork";
+import { rosterAttendanceIssue, ROSTER_ATTENDANCE_BATCH_LIMIT, ROSTER_ATTENDANCE_NOTE, type RosterAttendanceResult } from "../../lib/rosterAttendance";
 import ManualWorkDialog from "../../components/ManualWorkDialog";
 import styles from "../../components/RosterControls.module.css";
 
@@ -25,6 +26,13 @@ const store = "MOOROOLBARK";
 const MONEY = new Intl.NumberFormat("en-AU", { style: "currency", currency: "AUD" });
 const dateTime = new Intl.DateTimeFormat("en-AU", { dateStyle: "medium", timeStyle: "short", timeZone: "Australia/Melbourne" });
 const showTime = (iso: string | null | undefined) => iso ? dateTime.format(Date.parse(iso)) : "—";
+const shortDay = new Intl.DateTimeFormat("en-AU", { weekday: "short", day: "numeric", month: "short", timeZone: "Australia/Melbourne" });
+function timeRange(start: string | null, end: string | null, showDay: boolean) {
+  if (!start) return "—";
+  const a = Date.parse(start), b = end ? Date.parse(end) : NaN;
+  const time = Number.isFinite(b) ? (melbourneDate(a) === melbourneDate(b) ? melbourneTime(b) : `${shortDay.format(b)} ${melbourneTime(b)}`) : "Open";
+  return `${showDay ? `${shortDay.format(a)} · ` : ""}${melbourneTime(a)}–${time}`;
+}
 const inputTime = (iso: string | null) => iso ? `${melbourneDate(Date.parse(iso))}T${melbourneTime(Date.parse(iso))}` : "";
 const round2 = (value: number) => Math.round(value * 100) / 100;
 
@@ -54,6 +62,8 @@ export default function ClockAdjustmentPage() {
   const [error, setError] = useState("");
   const [edits, setEdits] = useState<Record<number, { start?: string; end?: string }>>({});
   const [manual, setManual] = useState<{ date: string; shift?: Shift }>();
+  const [selected, setSelected] = useState<number[]>([]);
+  const [rosterErrors, setRosterErrors] = useState<Record<number, string>>({});
   const request = useRef(0);
   const saving = useRef(false);
   const leaving = useRef(false);
@@ -80,7 +90,7 @@ export default function ClockAdjustmentPage() {
     return () => { live = false; };
   }, []);
   useEffect(() => {
-    const guard = (e: BeforeUnloadEvent) => { if (dirty && !leaving.current) e.preventDefault(); };
+    const guard = (e: BeforeUnloadEvent) => { if ((dirty || saving.current) && !leaving.current) e.preventDefault(); };
     window.addEventListener("beforeunload", guard);
     return () => window.removeEventListener("beforeunload", guard);
   }, [dirty]);
@@ -92,6 +102,8 @@ export default function ClockAdjustmentPage() {
     if (next.end < next.start) { setError("End Date must be on or after Start Date."); return; }
     if (!mayDiscard()) return;
     setEdits({});
+    setSelected([]);
+    setRosterErrors({});
     setError("");
     setNotice("");
     setRange({ mode, ...next });
@@ -148,17 +160,25 @@ export default function ClockAdjustmentPage() {
       const mins = start && end ? Math.max(0, (Date.parse(end) - Date.parse(start)) / 60000 - Number(shift?.break_minutes ?? 0)) : 0;
       const hours = round2(mins / 60);
       const payable = !!shift && !["CANCELLED", "ABSENT", "SICK", "COVERED"].includes(shift.shift_status ?? "");
-      return { clock, shift, hours, pay: payable ? round2(hours * Number(shift.hourly_rate ?? 0)) : 0 };
+      return { clock, shift, hours, payable, pay: payable ? round2(hours * Number(shift.hourly_rate ?? 0)) : 0 };
     });
   }, [data, ready, filter, range.start, range.end]);
   const manuals = ready ? (data?.manual ?? []).filter(row => filter === "all" || row.staff_id === filter) : [];
   const approved = manualPay(manuals, data?.clocks ?? []);
-  const missing = ready ? (data?.shifts ?? []).filter(shift => {
+  const missing = ready && data?.manual ? data.shifts.filter(shift => {
     const date = melbourneDate(Date.parse(shift.shift_start));
-    return date >= range.start && date <= range.end && date <= melbourneDate() &&
+    return date >= range.start && date <= range.end && Date.parse(shift.shift_end) <= Date.now() &&
       (filter === "all" || filter === shift.staff_id) && ["SCHEDULED", "WORKED"].includes(shift.shift_status ?? "SCHEDULED") &&
       !records.some(row => row.shift?.id === shift.id) && !manuals.some(row => row.matched_shift_id === shift.id);
   }) : [];
+  const missingRows = missing.map(shift => ({
+    shift,
+    issue: rosterAttendanceIssue(shift, !!data?.shifts.some(child => child.parent_shift_id === shift.id &&
+      !["CANCELLED", "ABSENT", "SICK"].includes(child.shift_status ?? ""))) ??
+      (hasClockConflict({ staff_id: shift.staff_id, actual_start_at: shift.shift_start, actual_end_at: shift.shift_end }, data?.clocks ?? [])
+        ? "A device clock overlaps this shift. Review it first." : null),
+  }));
+  const queued = missingRows.filter(row => selected.includes(row.shift.id) && !row.issue).map(row => row.shift);
   const people = data?.people ?? [];
   const name = (id: string) => {
     const person = people.find(row => row.id === id);
@@ -202,27 +222,57 @@ export default function ClockAdjustmentPage() {
     finally { saving.current = false; setLoading(false); }
   }
 
+  async function confirmRoster() {
+    if (!queued.length || saving.current) return;
+    const reviewed = queued.map(shift => `${name(shift.staff_id)} · ${timeRange(shift.shift_start, shift.shift_end, true)}${shift.break_minutes ? ` · ${shift.break_minutes} min break` : ""}`).join("\n");
+    if (!window.confirm(`Confirm these employees worked the listed roster times and breaks?\n\n${reviewed}\n\nThis records approved attendance. No device clock is created.`)) return;
+    saving.current = true;
+    setLoading(true);
+    setError("");
+    setNotice("");
+    setRosterErrors({});
+    try {
+      const { results } = await changeManualWork<{ results: RosterAttendanceResult[] }>(supabase, {
+        action: "confirm_roster", shifts: queued.map(({ id, staff_id, shift_start, shift_end, break_minutes, hourly_rate }) =>
+          ({ id, staff_id, shift_start, shift_end, break_minutes, hourly_rate })),
+      });
+      const failure = results.filter(row => row.status === "failed");
+      const count = results.length - failure.length;
+      setSelected([]);
+      await load();
+      setRosterErrors(Object.fromEntries(failure.map(row => [row.id, row.message ?? "Please check the record."])));
+      if (count) setNotice(`${count} ${count === 1 ? "shift" : "shifts"} confirmed as worked.`);
+      if (failure.length) setError(failure.map(result => {
+        const shift = queued.find(s => s.id === result.id);
+        return `${shift ? name(shift.staff_id) : "Shift"}: ${result.message ?? "Please check the record."}`;
+      }).join(" "));
+    } catch {
+      setError("Confirmation could not be verified. Refresh to check what was saved before trying again.");
+    } finally { saving.current = false; setLoading(false); }
+  }
+
   const hours = records.reduce((sum, row) => sum + row.hours, 0) + approved.reduce((sum, row) => sum + row.hours, 0);
   const pay = records.reduce((sum, row) => sum + row.pay, 0) + approved.reduce((sum, row) => sum + row.pay, 0);
+  const includedHours = records.reduce((sum, row) => sum + (row.payable ? row.hours : 0), 0) +
+    approved.reduce((sum, row) => sum + row.hours, 0);
+  const unmatched = records.filter(row => !row.shift && row.hours > 0);
   const dateText = rosterDateLabel(range.start) + (range.end !== range.start ? " – " + rosterDateLabel(range.end) : "");
+  const showDay = range.mode !== "day";
   return <main className={styles.shell}>
     <Head><title>Clock Adjustment | WAK Staff App</title></Head>
     <div className={styles.attendance}>
-      <header className={styles.panel}>
+      <header className={styles.clockHeading}>
         <div className={styles.dayHead}><h1>Clock Adjustment</h1>
-          <a href="/staff/home" onClick={e => { if (mayDiscard()) leaving.current = true; else e.preventDefault(); }}>← Back Home</a></div>
-        <p>Review device clocks, correct attendance and approve manual work records.</p>
+          <a href="/staff/home" onClick={e => { if (!saving.current && mayDiscard()) leaving.current = true; else e.preventDefault(); }}>← Back Home</a></div>
       </header>
       {!viewer ? <div className={styles.panel} role="status">{permission}</div> : <>
-        <section className={styles.panel} aria-label="Attendance filters">
+        <section className={`${styles.panel} ${styles.clockFilters}`} aria-label="Attendance filters">
           <div className={styles.dayHead}>
             <div className={styles.controls} aria-label="Date mode">
               {([["day", "Day"], ["week", "Payroll Week"], ["custom", "Custom Range"]] as const).map(([mode, label]) =>
                 <button type="button" key={mode} aria-pressed={range.mode === mode} disabled={loading}
                   onClick={() => { if (mode !== range.mode) view(mode, range.start, mode === "custom" ? range.end : range.start); }}>{label}</button>)}
             </div>
-            <button type="button" className={styles.primary} disabled={!ready || loading || data?.manual === null}
-              onClick={() => setManual({ date: range.start })}>Add Work Record</button>
           </div>
           <p className={styles.dateLabel}>{dateText} · Melbourne</p>
           <div className={styles.controls} style={{ margin: "10px 0" }}>
@@ -232,19 +282,21 @@ export default function ClockAdjustmentPage() {
               <label>End Date <input type="date" value={range.end} min={range.start} disabled={loading}
                 onChange={e => view("custom", range.start, e.target.value)} /></label><small>Both dates included.</small>
             </> : <>
-              <button type="button" disabled={loading} onClick={() => view(range.mode, shiftRosterDate(range.start, range.mode === "week" ? -7 : -1))}>
-                {range.mode === "week" ? "Previous Week" : "Previous Day"}</button>
+              <button type="button" aria-label={range.mode === "week" ? "Previous Week" : "Previous Day"}
+                disabled={loading} onClick={() => view(range.mode, shiftRosterDate(range.start, range.mode === "week" ? -7 : -1))}>
+                <span className={styles.clockWideNav}>{range.mode === "week" ? "Previous Week" : "Previous Day"}</span><span className={styles.clockCompactNav} aria-hidden="true">‹</span></button>
               <button type="button" disabled={loading} onClick={() => view(range.mode, melbourneDate())}>
                 {range.mode === "week" ? "This Payroll Week" : "Today"}</button>
-              <button type="button" disabled={loading} onClick={() => view(range.mode, shiftRosterDate(range.start, range.mode === "week" ? 7 : 1))}>
-                {range.mode === "week" ? "Next Week" : "Next Day"}</button>
+              <button type="button" aria-label={range.mode === "week" ? "Next Week" : "Next Day"}
+                disabled={loading} onClick={() => view(range.mode, shiftRosterDate(range.start, range.mode === "week" ? 7 : 1))}>
+                <span className={styles.clockWideNav}>{range.mode === "week" ? "Next Week" : "Next Day"}</span><span className={styles.clockCompactNav} aria-hidden="true">›</span></button>
               {range.mode === "day" && <input type="date" aria-label="Choose Date" disabled={loading} value={range.start}
                 onChange={e => view("day", e.target.value)} />}
             </>}
           </div>
           <div className={styles.controls}>
             <label>Employee <select aria-label="Employee Filter" value={filter} disabled={loading}
-              onChange={e => { if (mayDiscard()) { setEdits({}); setFilter(e.target.value); } }}>
+              onChange={e => { if (mayDiscard()) { setEdits({}); setSelected([]); setFilter(e.target.value); } }}>
               <option value="all">All employees</option>
               {[...options].sort((a, b) => name(a).localeCompare(name(b))).map(id => <option key={id} value={id}>{name(id)}</option>)}
             </select></label>
@@ -256,26 +308,44 @@ export default function ClockAdjustmentPage() {
         {error && <p className={styles.panel} role="alert">{error}</p>}
         {ready && data?.manual === null && <p className={styles.panel} role="alert">Manual records are unavailable. Totals may be incomplete.</p>}
         {ready && <>
-          <section className={styles.panel} aria-label="Summary">
-            <h2>Summary</h2>
-            <p><strong>{hours.toFixed(2)}h</strong> recorded work · <strong>{MONEY.format(pay)}</strong> payroll estimate</p>
-            <p>{records.length} clock {records.length === 1 ? "record" : "records"} · {manuals.length} manual {manuals.length === 1 ? "record" : "records"}</p>
-            <small>Open clocks and pending or conflicting manual records do not add payable time. Unmatched clocks show elapsed time but do not add an estimated wage here.</small>
-          </section>
+          {(missingRows.length > 0 || unmatched.length > 0) && <section className={styles.panel} aria-label="Needs attention">
+            <h2>Needs attention</h2>
+            {missingRows.length > 0 && <>
+              <p>Rostered, no clock. Select the shifts that were actually worked as rostered.</p>
+              <ul className={styles.clockRows}>{missingRows.map(({ shift, issue }) => <li key={shift.id} id={`shift-${shift.id}`} className={styles.clockRow}>
+                <label className={styles.clockPick}>
+                  <input type="checkbox" checked={selected.includes(shift.id)} disabled={loading || !!issue ||
+                    (selected.length >= ROSTER_ATTENDANCE_BATCH_LIMIT && !selected.includes(shift.id))}
+                    onChange={e => setSelected(ids => e.target.checked ? [...ids, shift.id] : ids.filter(id => id !== shift.id))} />
+                  <span><strong>{name(shift.staff_id)}</strong><small>{timeRange(shift.shift_start, shift.shift_end, showDay)}
+                    {!!shift.break_minutes && ` · ${shift.break_minutes} min break`}</small></span>
+                </label>
+                {issue && <small>{issue}</small>}
+                {!shift.parent_shift_id && !shift.covered_by_staff_id && <button type="button" className={styles.clockTextButton} disabled={loading}
+                  onClick={() => setManual({ date: melbourneDate(Date.parse(shift.shift_start)), shift })}>Different times</button>}
+                {rosterErrors[shift.id] && <small role="alert">{rosterErrors[shift.id]}</small>}
+              </li>)}</ul>
+              <button type="button" className={styles.primary} disabled={loading || !queued.length} onClick={() => void confirmRoster()}>
+                {loading ? "Checking…" : queued.length > 1 ? `Confirm ${queued.length} as rostered` : "Confirm as rostered"}
+              </button>
+            </>}
+            {unmatched.length > 0 && <p className={styles.clockWarning}>Clocked without a roster match: review for payroll.{" "}
+              <a href={`/owner/staff-summary?from=${range.start}&to=${range.end}#unrostered`}>Owner payroll review</a></p>}
+          </section>}
           <section className={styles.panel} aria-label="Attendance records">
             <h2>Attendance Records</h2>
             {!records.length && !manuals.length && <p>No attendance in this date range and employee filter.</p>}
-            <ul className={styles.shiftList}>
-              {records.map(({ clock, shift, hours }) => <li key={`clock-${clock.id}`} className={styles.workCard} id={shift ? `shift-${shift.id}` : undefined}>
-                <strong>{name(clock.staff_id)} · {clock.device_tag === "MANUAL_CREATE" ? "Legacy manual clock" : "Device clock"}</strong>
-                <span>Recorded: {showTime(clock.clock_in_at)} – {showTime(clock.clock_out_at)}</span>
-                {(clock.adjusted_clock_in_at || clock.adjusted_clock_out_at) && <span>Adjusted: {showTime(clock.adjusted_clock_in_at)} – {showTime(clock.adjusted_clock_out_at)}</span>}
-                {!clock.clock_out_at && !clock.adjusted_clock_out_at && <span>Open clock</span>}
-                <small>{shift ? `Roster reference: ${showTime(shift.shift_start)} – ${showTime(shift.shift_end)}${shift.parent_shift_id ? " · Cover shift" : ""}` : "No matching roster shift"} · {hours.toFixed(2)}h</small>
-                {shift?.covered_by_staff_id && <small>Covered by {name(shift.covered_by_staff_id)}</small>}
-                {shift?.cover_note && <small>{shift.cover_note}</small>}
-                <details>
+            <ul className={styles.clockRows}>
+              {records.map(({ clock, shift }) => <li key={`clock-${clock.id}`} className={styles.clockRow} id={shift ? `shift-${shift.id}` : undefined}>
+                <div><strong>{name(clock.staff_id)}</strong><small>{timeRange(clock.adjusted_clock_in_at ?? clock.clock_in_at,
+                  clock.adjusted_clock_out_at ?? clock.clock_out_at, showDay)}</small>
+                  {!shift && <small>No roster match</small>}</div>
+                <details className={styles.clockDetail}>
                   <summary>Adjust Clock</summary>
+                  <small>{clock.device_tag === "MANUAL_CREATE" ? "Legacy manual clock" : "Device clock"}: {showTime(clock.clock_in_at)} – {showTime(clock.clock_out_at)}</small>
+                  {shift && <small>Roster: {timeRange(shift.shift_start, shift.shift_end, true)}{shift.parent_shift_id ? " · Cover shift" : ""}</small>}
+                  {shift?.covered_by_staff_id && <small>Covered by {name(shift.covered_by_staff_id)}</small>}
+                  {shift?.cover_note && <small>{shift.cover_note}</small>}
                   <div className={styles.controls}>
                     <label>Adjusted in <input type="datetime-local" value={edits[clock.id]?.start ?? inputTime(clock.adjusted_clock_in_at ?? clock.clock_in_at)}
                       disabled={loading} onChange={e => setEdits(value => ({ ...value, [clock.id]: { ...value[clock.id], start: e.target.value } }))} /></label>
@@ -292,31 +362,30 @@ export default function ClockAdjustmentPage() {
               {manuals.map(row => {
                 const conflict = hasClockConflict(row, data?.clocks ?? []);
                 const paid = approved.find(item => item.row.id === row.id);
-                return <li className={styles.workCard} key={`manual-${row.id}`}>
-                  <strong>{name(row.staff_id)} · Manual — no device clock</strong>
-                  <span>{showTime(row.actual_start_at)} – {showTime(row.actual_end_at)}</span>
-                  <small>Reason: {row.reason_note}</small>
-                  <small>Entered by {name(row.created_by)} · {showTime(row.created_at)}</small>
-                  {row.status === "READY" && row.reviewed_by && <small>Reviewed by {name(row.reviewed_by)} · {showTime(row.reviewed_at)}</small>}
+                return <li className={styles.clockRow} key={`manual-${row.id}`}>
+                  <div><strong>{name(row.staff_id)}</strong>
+                  <small>{timeRange(row.actual_start_at, row.actual_end_at, showDay)}</small>
                   <small>{conflict ? "Clock conflict — not counted again" : paid ? `Approved · ${paid.hours.toFixed(2)}h` :
-                    row.status === "NEEDS_REVIEW" ? "Needs review · not included in payroll" : "Pay details unavailable"}</small>
+                    row.status === "NEEDS_REVIEW" ? "Needs review · not included in payroll" : "Pay details unavailable"}</small></div>
+                  <details className={styles.clockDetail}><summary>Details</summary>
+                    <small>{row.reason_note === ROSTER_ATTENDANCE_NOTE ? "Confirmed as rostered — no device clock" : "Manual — no device clock"}</small>
+                    <small>Reason: {row.reason_note}</small>
+                    <small>Entered by {name(row.created_by)} · {showTime(row.created_at)}</small>
+                    {row.status === "READY" && row.reviewed_by && <small>Reviewed by {name(row.reviewed_by)} · {showTime(row.reviewed_at)}</small>}
+                  </details>
                   {row.status === "NEEDS_REVIEW" && <button type="button" className={styles.primary}
                     disabled={loading || conflict} onClick={() => approve(row)}>Approve Work Record</button>}
                 </li>;
               })}
             </ul>
+            <button type="button" className={styles.clockTextButton} disabled={!ready || loading || data?.manual === null}
+              onClick={() => setManual({ date: range.start })}>Add Work Record</button>
           </section>
-          {missing.length > 0 && <details className={styles.panel}>
-            <summary>Roster References · {missing.length} without an attendance record</summary>
-            <p>Planned times are not recorded attendance.</p>
-            <ul className={styles.shiftList}>{missing.map(shift => <li key={shift.id} className={styles.workCard} id={`shift-${shift.id}`}>
-              <strong>{name(shift.staff_id)}</strong>
-              <span>{showTime(shift.shift_start)} – {showTime(shift.shift_end)}</span>
-              {shift.parent_shift_id ? <small>Cover shift — check the roster relationship before adding a record.</small> :
-                <button type="button" disabled={loading || data?.manual === null}
-                  onClick={() => setManual({ date: melbourneDate(Date.parse(shift.shift_start)), shift })}>Add Missing Work</button>}
-            </li>)}</ul>
-          </details>}
+          <section className={styles.panel} aria-label="Summary"><details className={styles.clockDetail}>
+            <summary>Payroll estimate</summary>
+            <p><strong>{includedHours.toFixed(2)}h</strong> in the estimate · <strong>{MONEY.format(pay)}</strong></p>
+            <small>{hours.toFixed(2)}h recorded · {records.length} clock {records.length === 1 ? "record" : "records"} · {manuals.length} manual {manuals.length === 1 ? "record" : "records"}.</small>
+          </details></section>
         </>}
       </>}
       {manual && <ManualWorkDialog date={manual.date}

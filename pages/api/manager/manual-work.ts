@@ -2,6 +2,7 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { authorizeStoreRequest, serverSupabaseAdmin } from "../../../lib/server/storeAccess";
 import { isRosterDate, melbourneDate, rosterShiftTimes } from "../../../lib/rosterCalendar";
 import { rosterRateColumn } from "../../../lib/rosterCreateRate";
+import { confirmRosterAttendance, rosterSelections } from "../../../lib/server/confirmRosterAttendance";
 
 const store = "MOOROOLBARK";
 const validId = (id: unknown) => typeof id === "number" && Number.isSafeInteger(id) && id > 0;
@@ -26,6 +27,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   if (!access.allowed) return res.status(access.status).json({ error: "Please check your sign-in and store access." });
   if (!["OWNER", "MANAGER"].includes(access.role)) return res.status(403).json({ error: "Manager or Owner access is required." });
   const body = req.body ?? {};
+  if (body.action === "confirm_roster") {
+    const selections = rosterSelections(body.shifts);
+    if (!selections) return res.status(400).json({ error: "Select up to 20 different completed shifts." });
+    return res.status(200).json({ results: await confirmRosterAttendance(access.actorId, selections) });
+  }
   const args: Record<string, unknown> = {
     p_actor: access.actorId, p_staff: null, p_start: null, p_end: null, p_shift: null,
     p_note: null, p_rate: null, p_id: null, p_version: null,

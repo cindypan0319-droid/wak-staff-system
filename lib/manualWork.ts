@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { rosterBounds } from "./rosterCalendar";
+import { ROSTER_ATTENDANCE_NOTE } from "./rosterAttendance";
 
 export type ManualWork = {
   id: number; staff_id: string; status: "READY" | "NEEDS_REVIEW"; matched_shift_id: number | null;
@@ -22,7 +23,7 @@ export async function loadManualWork(client: SupabaseClient, store: string, from
     if (!data || data.length < 500) return rows;
   }
 }
-export async function changeManualWork(client: SupabaseClient, input: object) {
+export async function changeManualWork<T = unknown>(client: SupabaseClient, input: object): Promise<T> {
   const { data } = await client.auth.getSession();
   if (!data.session?.access_token) throw new Error("Please sign in again.");
   const res = await fetch("/api/manager/manual-work", { method: "POST",
@@ -30,9 +31,10 @@ export async function changeManualWork(client: SupabaseClient, input: object) {
     body: JSON.stringify(input) });
   const body = await res.json();
   if (!res.ok) throw new Error(body.error ?? "Could not save attendance.");
+  return body as T;
 }
 const ms = (value: string | null | undefined) => value ? Date.parse(value) : NaN;
-export function hasClockConflict(row: ManualWork, clocks: ClockEvidence[]) {
+export function hasClockConflict(row: Pick<ManualWork, "staff_id" | "actual_start_at" | "actual_end_at">, clocks: ClockEvidence[]) {
   const start = ms(row.actual_start_at), end = ms(row.actual_end_at);
   return clocks.some(c => {
     if (c.staff_id !== row.staff_id) return false;
@@ -54,4 +56,13 @@ export function manualPay(rows: ManualWork[], clocks: ClockEvidence[]) {
 export function manualReplacesRoster(row: ManualWork, shift: { id: number; staff_id: string; shift_start: string; shift_end: string }) {
   return row.staff_id === shift.staff_id && (row.matched_shift_id === shift.id ||
     (ms(row.actual_start_at) < ms(shift.shift_end) && ms(shift.shift_start) < ms(row.actual_end_at)));
+}
+
+// A reviewed exact shift is a single attendance source, not an addition to a
+// roster fallback or to a different non-overlapping clock picked by the legacy
+// report's fuzzy matcher. manualPay has already excluded actual clock conflicts.
+export function confirmedRosterReplaces(row: ManualWork, shift: { id: number; staff_id: string; shift_start: string; shift_end: string }) {
+  return row.status === "READY" && row.reason_note === ROSTER_ATTENDANCE_NOTE &&
+    row.staff_id === shift.staff_id && row.matched_shift_id === shift.id &&
+    ms(row.actual_start_at) === ms(shift.shift_start) && ms(row.actual_end_at) === ms(shift.shift_end);
 }
