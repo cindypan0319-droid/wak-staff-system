@@ -121,7 +121,6 @@ const CARD_BG = "#FFFFFF";
 const BORDER = "#E5E7EB";
 const TEXT = "#111827";
 const MUTED = "#6B7280";
-const ESTIMATE_TEXT = "#7C3AED";
 const ESTIMATE_BG = "#F5F3FF";
 
 const SHIFT_BG = "#F7FBFF";
@@ -2375,6 +2374,16 @@ export default function RosterWeek() {
             {activeProfiles.map(person => <option key={person.id} value={person.id}>{staffName(person.id)}</option>)}
             {drawerStaffId && !drawerStaffActive && <option value={drawerStaffId}>{staffName(drawerStaffId)} (inactive)</option>}
           </select></label> : <p>{staffName(drawerStaffId)}</p>}
+          {!unEditing && <label>Unavailable date <input type="date" aria-label="Unavailable date" value={unDraft.date}
+            min={weekStart} max={shiftRosterDate(weekStart, 6)} disabled={drawerSaving}
+            onChange={event => {
+              const date = event.target.value;
+              const dayIdx = weekDates.indexOf(date);
+              if (dayIdx === -1) return;
+              setDrawerDayIdx(dayIdx);
+              setUnDraft(value => ({ ...value, date }));
+              setDrawerDirty(true);
+            }} style={inputStyle("100%")} /></label>}
           {unEditing && unDraft.date !== shiftRosterDate(weekStart, drawerDayIdx) &&
             <p className={styles.dateLabel}>Period starts {rosterDateLabel(unDraft.date)}</p>}
           <fieldset disabled={drawerSaving}>
@@ -2581,6 +2590,7 @@ export default function RosterWeek() {
           <details style={{ marginTop: 10 }}>
             <summary>More</summary>
             <div className={styles.controls} style={{ marginTop: 8 }}>
+              {!dayView && subtleButton("Add Unavailability", () => openDrawerForUnavailable("", Math.max(0, weekDates.indexOf(selectedDate))), { disabled: busy })}
               {subtleButton("Copy Previous Week", handleCopyFromPreviousWeek, { disabled: busy })}
               {subtleButton("Update Rates", async () => {
                 if (confirm("Apply the latest pay rates to all shifts in this week?")) await applyLatestRatesForWeek();
@@ -2617,6 +2627,9 @@ export default function RosterWeek() {
             <h2>Day and Night Coverage</h2>
             {coverageRows ? <CoverageSummary date={selectedDate} rows={coverageRows} target={staffingTarget(selectedDate)} />
               : <p role="status">{coverageRows === null ? "Roster is unavailable." : "Loading roster…"}</p>}
+            {coverageRows && <div className={styles.rosterInlineSummary} aria-label="Daily payroll">
+              {Number(dailyActualPayrollTotals[weekDates.indexOf(selectedDate)]?.hours ?? 0).toFixed(2)}h · {fmtMoney(dailyActualPayrollTotals[weekDates.indexOf(selectedDate)]?.pay ?? 0)} actual payroll
+            </div>}
 
             {dayRows?.length ? <ul className={styles.shiftList}>
               {dayRows.map(row => {
@@ -2660,27 +2673,44 @@ export default function RosterWeek() {
           </section>
         </section>
         {!dayView && <section className={styles.mobileWeekOnly} aria-label="Weekly Roster">
-          {weekDates.map(date => <article className={styles.panel} key={date}>
+          {weekDates.map((date, i) => <article className={styles.panel} key={date}>
             <div className={styles.dayHead}><strong>{rosterDateLabel(date)}</strong>
               <button type="button" onClick={() => {
                 if (!discardStaffing()) return;
                 setSelectedDate(date); setView("day");
               }}>Open Day</button></div>
             {coverageRows && <CoverageSummary date={date} rows={coverageRows} target={staffingTarget(date)} />}
+            {coverageRows && <div className={styles.rosterInlineSummary} aria-label="Daily payroll">
+              {Number(dailyActualPayrollTotals[i]?.hours ?? 0).toFixed(2)}h · {fmtMoney(dailyActualPayrollTotals[i]?.pay ?? 0)} actual payroll
+            </div>}
           </article>)}
         </section>}
 
-        <details className={styles.panel}>
-          <summary>Summary · Payroll and Sales</summary>
+        <section className={styles.panel} aria-label="Weekly payroll overview">
+          <div className={styles.rosterPayrollSummary}><h2>Week payroll</h2>
+            <span><strong>{weekActualPayrollHours.toFixed(2)}h</strong> · <strong>{fmtMoney(weekActualPayrollPay)}</strong> actual payroll</span></div>
           {manualPayroll?.rows === null && <p>Manual work is unavailable. Payroll totals may be incomplete.</p>}
+          <details className={styles.rosterSalesDetails}>
+          <summary>Sales &amp; labour details</summary>
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginTop: 12 }}>
-            {statCard("Payroll hours", `${weekActualPayrollHours.toFixed(2)}h`, WAK_BLUE)}
-            {statCard("Actual payroll", fmtMoney(weekActualPayrollPay), WAK_RED)}
             {statCard("Week net sales", weekTotalNetSales > 0 ? fmtMoney(weekTotalNetSales) : "No data", WAK_BLUE)}
             {statCard("Actual Labour / Net Sales",
               weekActualLabourNetPct !== null ? fmtPercent(weekActualLabourNetPct) : "—", labourPctColor(weekActualLabourNetPct))}
           </div>
-        </details>
+          <ul className={styles.rosterSalesList} aria-label="Daily payroll and sales">
+            {weekDates.map((date, i) => {
+              const sales = getSalesForDay(date);
+              const actual = dailyActualPayrollTotals[i];
+              const ratio = sales.value > 0 ? (Number(actual?.pay ?? 0) / sales.value) * 100 : null;
+              return <li key={date}><strong>{rosterDateLabel(date)}</strong>
+                <span>{Number(actual?.hours ?? 0).toFixed(2)}h · {fmtMoney(actual?.pay ?? 0)} actual payroll</span>
+                <span>{sales.source === "ESTIMATE" ? "Est. net sales" : "Net sales"}: {sales.value > 0 ? fmtMoney(sales.value) : "No data"}</span>
+                <span style={{ color: labourPctColor(ratio) }}>{sales.source === "ESTIMATE" ? "Est. labour" : "Labour"}: {ratio === null ? "—" : fmtPercent(ratio)}</span>
+              </li>;
+            })}
+          </ul>
+          </details>
+        </section>
         <div className={styles.weekOnly}>
         <div
           style={{
@@ -2788,59 +2818,9 @@ export default function RosterWeek() {
                           </div>
                         ) : null}
 
-                        <details style={{ marginTop: 8 }}><summary>Summary</summary>
-                        {(() => {
-                          const salesInfo = getSalesForDay(dayISO);
-                          const dayNetSales = salesInfo.value;
-                          const actualPay = Number(dailyActualPayrollTotals[i]?.pay ?? 0);
-                          const actualHours = Number(dailyActualPayrollTotals[i]?.hours ?? 0);
-                          const actualLabourNetPct = dayNetSales > 0 ? (actualPay / dayNetSales) * 100 : null;
-
-                          return (
-                            <div style={{ fontSize: 12, color: MUTED, marginTop: 4, lineHeight: 1.5 }}>
-                              <div>
-                                Payroll hours: <b style={{ color: TEXT }}>{actualHours.toFixed(2)}h</b>
-                              </div>
-                              <div>
-                                Actual payroll: <b style={{ color: TEXT }}>{fmtMoney(actualPay)}</b>
-                              </div>
-                              <div
-                                style={{
-                                  color: salesInfo.source === "ESTIMATE" ? ESTIMATE_TEXT : MUTED,
-                                  fontWeight: salesInfo.source === "ESTIMATE" ? 800 : 400,
-                                }}
-                              >
-                                {salesInfo.source === "ACTUAL"
-                                  ? "Net sales"
-                                  : salesInfo.source === "ESTIMATE"
-                                  ? "Est. net sales"
-                                  : "Net sales"}
-                                :{" "}
-                                <b style={{ color: salesInfo.source === "ESTIMATE" ? ESTIMATE_TEXT : TEXT }}>
-                                  {dayNetSales > 0 ? fmtMoney(dayNetSales) : "No data"}
-                                </b>
-                              </div>
-
-                              <div
-                                style={{
-                                  color: salesInfo.source === "ESTIMATE" ? ESTIMATE_TEXT : MUTED,
-                                  fontWeight: salesInfo.source === "ESTIMATE" ? 800 : 400,
-                                }}
-                              >
-                                {salesInfo.source === "ACTUAL"
-                                  ? "Actual Labour/Net"
-                                  : salesInfo.source === "ESTIMATE"
-                                  ? "Est. Labour/Net"
-                                  : "Actual Labour/Net"}
-                                :{" "}
-                                <b style={{ color: labourPctColor(actualLabourNetPct) }}>
-                                  {actualLabourNetPct !== null ? fmtPercent(actualLabourNetPct) : "—"}
-                                </b>
-                              </div>
-                            </div>
-                          );
-                        })()}
-                        </details>
+                        <div className={styles.rosterInlineSummary} aria-label="Daily payroll">
+                          {Number(dailyActualPayrollTotals[i]?.hours ?? 0).toFixed(2)}h · {fmtMoney(dailyActualPayrollTotals[i]?.pay ?? 0)} payroll
+                        </div>
                       </th>
                     );
                   })}
@@ -2998,7 +2978,10 @@ export default function RosterWeek() {
                           ) : null}
 
                           {dayUnav.length > 0 ? (
-                            <div
+                            <button
+                              type="button"
+                              aria-label={`Unavailability: ${staffName(sid)}, ${rosterDateLabel(shiftRosterDate(weekStart, dayIdx))}`}
+                              className={styles.rosterUnavailable}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openDrawerForUnavailable(sid, dayIdx);
@@ -3011,26 +2994,19 @@ export default function RosterWeek() {
                                 background: UNAV_BG,
                               }}
                             >
-                              <div style={{ fontWeight: 800, color: UNAV_TEXT, marginBottom: 4 }}>Unavailable</div>
-
                               {dayUnav.slice(0, 3).map((u, idx) => (
-                                <div key={`${u.kind}-${u.id}-${idx}`} style={{ fontSize: 12, color: TEXT, marginTop: 4 }}>
+                                <span key={`${u.kind}-${u.id}-${idx}`} style={{ color: UNAV_TEXT }}>
                                   {unavailableLabel(u.start_at, u.end_at)}
-                                  {u.reason ? ` | ${u.reason}` : ""}
-                                  {u.kind === "recurring"
-                                    ? u.isSkippedThisWeek
-                                      ? " (rule skipped)"
-                                      : " (weekly)"
-                                    : " (one-off)"}
-                                </div>
+                                  {u.isSkippedThisWeek ? " · skipped" : ""}
+                                </span>
                               ))}
 
                               {dayUnav.length > 3 ? (
-                                <div style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>
+                                <span style={{ color: MUTED }}>
                                   +{dayUnav.length - 3} more
-                                </div>
+                                </span>
                               ) : null}
-                            </div>
+                            </button>
                           ) : null}
 
                           <div style={{ display: "grid", gap: 8 }}>
@@ -3067,11 +3043,10 @@ export default function RosterWeek() {
 
                                   {note ? <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>Note: {note}</div> : null}
 
-                                  <details onClick={event => event.stopPropagation()} style={{ fontSize: 12, color: MUTED, marginTop: 4 }}>
-                                    <summary>Summary</summary>
-                                    <div>{r.hours_worked.toFixed(2)}h · Rate ${Number(r.applied_rate ?? 0).toFixed(2)}</div>
-                                    <div>Wage ${Number(r.estimated_wage ?? 0).toFixed(2)}</div>
-                                  </details>
+                                  <div className={styles.rosterInlineSummary}>
+                                    {r.hours_worked.toFixed(2)}h · {fmtMoney(r.estimated_wage ?? 0)}
+                                    <small> · {fmtMoney(r.applied_rate ?? 0)}/h</small>
+                                  </div>
                                 </div>
                               );
                             })}
@@ -3080,9 +3055,6 @@ export default function RosterWeek() {
                           {dayRows.length === 0 && dayLeaves.length === 0 && dayUnav.length === 0 ? (
                             <div style={{ fontSize: 12, color: "#9CA3AF" }}>Click to add</div>
                           ) : null}
-                          {isStaffActive(sid) && <button type="button" onClick={event => {
-                            event.stopPropagation(); openDrawerForUnavailable(sid, dayIdx);
-                          }} style={{ marginTop: 6, background: "none", border: 0, color: WAK_BLUE, cursor: "pointer" }}>Availability</button>}
                         </td>
                       );
                     })}
@@ -3100,10 +3072,10 @@ export default function RosterWeek() {
                         width: 100,
                       }}
                     >
-                      <details><summary>Summary</summary>
+                      <div className={styles.rosterPersonTotal} aria-label="Staff weekly total">
                         <div>{Number(weeklySummaryByStaff[sid]?.totalHours ?? 0).toFixed(2)}h</div>
                         <div>{fmtMoney(weeklySummaryByStaff[sid]?.wage ?? 0)}</div>
-                      </details>
+                      </div>
                     </td>
                   </tr>
                 ))}
