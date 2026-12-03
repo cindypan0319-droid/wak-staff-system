@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
-import { loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
-import { melbourneDate, rosterWeekday } from "../../lib/rosterCalendar";
+import { confirmedRosterReplaces, loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
+import { isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterWeekday } from "../../lib/rosterCalendar";
 import { rosterRateColumn } from "../../lib/rosterCreateRate";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
-
-type Range = { startISO: string; endISO: string };
+import { confirmedClockEstimate, unrosteredClocks } from "../../lib/deviceClockReview";
 
 type ShiftStatus =
   | "SCHEDULED"
@@ -59,6 +58,19 @@ type LeaveRecord = {
   reason: string | null;
 };
 
+async function readPayrollPages<T>(
+  request: (start: number, end: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+) {
+  const rows: T[] = [];
+  const size = 500;
+  for (let offset = 0; ; offset += size) {
+    const { data, error } = await request(offset, offset + size - 1);
+    if (error) return { data: null, error };
+    rows.push(...(data ?? []));
+    if (!data || data.length < size) return { data: rows, error: null };
+  }
+}
+
 type DayType =
   | "WEEKDAY"
   | "SATURDAY"
@@ -92,22 +104,8 @@ function minutesBetween(aISO: string | null | undefined, bISO: string | null | u
   return Math.max(0, Math.round((b - a) / 60000));
 }
 
-function addDays(dateStr: string, days: number) {
-  const d = new Date(`${dateStr}T00:00:00`);
-  d.setDate(d.getDate() + days);
-  return d.toISOString();
-}
-
-function buildRange(fromDate: string, toDate: string): Range {
-  const startISO = new Date(`${fromDate}T00:00:00`).toISOString();
-  const endISO = addDays(toDate, 1);
-  return { startISO, endISO };
-}
-
 function todayDateInputValue() {
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return melbourneDate();
 }
 
 function isClockInsideSelectedLocalDates(clock: TimeClock, fromDate: string, toDate: string) {
@@ -117,10 +115,7 @@ function isClockInsideSelectedLocalDates(clock: TimeClock, fromDate: string, toD
   const date = new Date(basis);
   if (Number.isNaN(date.getTime())) return false;
 
-  const yyyy = date.getFullYear();
-  const mm = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
-  const localISO = `${yyyy}-${mm}-${dd}`;
+  const localISO = melbourneDate(date);
   return localISO >= fromDate && localISO <= toDate;
 }
 
@@ -324,6 +319,8 @@ export default function OwnerStaffSummaryPage() {
 
   const isOwner = viewerRole === "OWNER";
   const [manualWork, setManualWork] = useState<ManualWork[]>([]);
+  const [loadedRange, setLoadedRange] = useState<{ from: string; to: string; manualAvailable: boolean }>();
+  const [clockReviews, setClockReviews] = useState<Record<number, { breaks: string; rate: string; included: boolean }>>({});
 
   async function loadPermission() {
     setAuthLoading(true);
@@ -360,6 +357,7 @@ export default function OwnerStaffSummaryPage() {
   const [fromDate, setFromDate] = useState<string>(todayDateInputValue());
   const [toDate, setToDate] = useState<string>(todayDateInputValue());
   const [selectedStaffId, setSelectedStaffId] = useState<string>("ALL");
+  const currentReport = loadedRange?.from === fromDate && loadedRange?.to === toDate;
 
   const [loading, setLoading] = useState(false);
   const [msg, setMsg] = useState("");
@@ -394,34 +392,40 @@ export default function OwnerStaffSummaryPage() {
     return profiles.find((profile) => profile.id === staffId)?.is_active === true;
   }
 
-  async function fetchData() {
+  async function fetchData(from = fromDate, to = toDate) {
     if (!isOwner) return;
+    if (!isRosterDate(from) || !isRosterDate(to) || from > to) {
+      setMsg("Select a valid start and end date.");
+      return;
+    }
 
     setLoading(true);
     setMsg("");
+    setLoadedRange(undefined);
+    setClockReviews({});
 
     try {
-      const { startISO, endISO } = buildRange(fromDate, toDate);
+      const { startISO, endISO } = rosterBounds(from, to);
 
       const clockWindowStart = new Date(new Date(startISO).getTime() - 6 * 60 * 60 * 1000).toISOString();
       const clockWindowEnd = new Date(new Date(endISO).getTime() + 6 * 60 * 60 * 1000).toISOString();
 
       const [shiftRes, clockRes, profileRes, rateRes, leaveRes, manual] = await Promise.all([
-        supabase
+        readPayrollPages((first, last) => supabase
           .from("shifts")
           .select("*")
           .gte("shift_start", startISO)
           .lt("shift_start", endISO)
-          .order("shift_start", { ascending: true })
-          .limit(1000),
+          .order("shift_start", { ascending: true }).order("id")
+          .range(first, last)),
 
-        supabase
+        readPayrollPages((first, last) => supabase
           .from("time_clock")
           .select("*")
           .gte("clock_in_at", clockWindowStart)
           .lt("clock_in_at", clockWindowEnd)
-          .order("clock_in_at", { ascending: true })
-          .limit(3000),
+          .order("clock_in_at", { ascending: true }).order("id")
+          .range(first, last)),
 
         supabase.from("profiles").select("*").order("full_name", { ascending: true }),
 
@@ -433,7 +437,7 @@ export default function OwnerStaffSummaryPage() {
           .lt("start_at", endISO)
           .gt("end_at", startISO)
           .order("start_at", { ascending: true }),
-        loadManualWork(supabase, "MOOROOLBARK", fromDate, toDate).catch(() => null),
+        loadManualWork(supabase, "MOOROOLBARK", from, to).catch(() => null),
       ]);
 
       if (shiftRes.error) return setMsg("Error fetching shifts: " + shiftRes.error.message);
@@ -448,6 +452,7 @@ export default function OwnerStaffSummaryPage() {
       setPayRates((rateRes.data ?? []) as any);
       setLeaveRows((leaveRes.data ?? []) as any);
       setManualWork(manual ?? []);
+      setLoadedRange({ from, to, manualAvailable: manual !== null });
       if (!manual) setMsg("Manual work is unavailable. Payroll totals may be incomplete.");
     } catch (e: any) {
       setMsg("Error: " + (e?.message ?? String(e)));
@@ -457,7 +462,14 @@ export default function OwnerStaffSummaryPage() {
   }
 
   useEffect(() => {
-    if (!authLoading && isOwner) fetchData();
+    if (!authLoading && isOwner) {
+      const params = new URLSearchParams(window.location.search);
+      const from = params.get("from"), to = params.get("to");
+      if (isRosterDate(from) && isRosterDate(to) && from <= to) {
+        setFromDate(from); setToDate(to);
+        void fetchData(from, to);
+      } else void fetchData();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authLoading, viewerRole]);
 
@@ -596,13 +608,35 @@ export default function OwnerStaffSummaryPage() {
     );
   }, [shifts, selectedStaffId]);
 
+  const pendingDevice = useMemo(() => {
+    if (!loadedRange) return [];
+    const claimed = new Set(shifts.flatMap(shift => {
+      const clock = findClockForShift(shift);
+      return clock ? [clock.id] : [];
+    }));
+    return unrosteredClocks(clocks, shifts, manualWork, claimed, loadedRange.from, loadedRange.to);
+    // The existing roster matcher depends on the loaded clocks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clocks, shifts, manualWork, loadedRange]);
+  const reviewedDeviceRows = useMemo(() => pendingDevice.flatMap(row => {
+    if (!loadedRange?.manualAvailable || (selectedStaffId !== "ALL" && row.clock.staff_id !== selectedStaffId)) return [];
+    const input = clockReviews[row.clock.id];
+    const estimate = input?.included ? confirmedClockEstimate(row, input.breaks, input.rate) : null;
+    if (!estimate) return [];
+    const weekday = rosterWeekday(row.date);
+    const dayType: DayType = rosterRateColumn(row.date, "clock") === "holiday_rate" ? "PUBLIC_HOLIDAY" :
+      weekday === 6 ? "SATURDAY" : weekday === 0 ? "SUNDAY" : "WEEKDAY";
+    return [{ staffId: row.clock.staff_id, dayType, rate: estimate.rate, payrollHours: estimate.hours, pay: estimate.pay }];
+  }), [pendingDevice, loadedRange, selectedStaffId, clockReviews]);
+
   const rows = useMemo(() => {
     const added = manualPay(manualWork.filter(row => selectedStaffId === "ALL" || selectedStaffId === row.staff_id), clocks);
     const legacy = filteredShifts.flatMap((shift) => {
       const clock = findClockForShift(shift);
       const leave = findLeaveForShift(shift);
       const payroll = getPayrollResult(shift, clock, leave);
-      if (payroll.source === "ROSTER" && added.some(record => manualReplacesRoster(record.row, shift))) return [];
+      if (added.some(record => confirmedRosterReplaces(record.row, shift) ||
+        (payroll.source === "ROSTER" && manualReplacesRoster(record.row, shift)))) return [];
       return [{
         staffId: shift.staff_id,
         dayType: payroll.dayType,
@@ -619,12 +653,13 @@ export default function OwnerStaffSummaryPage() {
       return { staffId: row.staff_id, dayType, rate, payrollHours: hours, pay };
     })];
   }, [filteredShifts, clocks, leaveRows, weekdayRateByStaff, manualWork, selectedStaffId]);
+  const visibleRows = useMemo(() => [...rows, ...reviewedDeviceRows], [rows, reviewedDeviceRows]);
 
   const overallSummary = useMemo(() => {
     let totalHours = 0;
     let totalPay = 0;
 
-    for (const r of rows) {
+    for (const r of visibleRows) {
       totalHours += Number(r.payrollHours ?? 0);
       totalPay += Number(r.pay ?? 0);
     }
@@ -633,7 +668,7 @@ export default function OwnerStaffSummaryPage() {
       totalHours: round2(totalHours),
       totalPay: round2(totalPay),
     };
-  }, [rows]);
+  }, [visibleRows]);
 
   const summaryByStaff = useMemo(() => {
     const map: Record<
@@ -650,7 +685,7 @@ export default function OwnerStaffSummaryPage() {
       }
     > = {};
 
-    for (const r of rows) {
+    for (const r of visibleRows) {
       if (!r.dayType) continue;
       if (!r.payrollHours || r.payrollHours <= 0) continue;
 
@@ -710,7 +745,7 @@ export default function OwnerStaffSummaryPage() {
           }),
       }))
       .sort((a, b) => a.staffName.localeCompare(b.staffName));
-  }, [rows, nameById]);
+  }, [visibleRows, nameById]);
 
   const staffOptions = useMemo(() => {
     const staffIds = new Set<string>(manualWork.map(row => row.staff_id));
@@ -914,7 +949,7 @@ export default function OwnerStaffSummaryPage() {
               </select>
             </div>
 
-            {actionButton("Apply", fetchData, { primary: true, disabled: loading })}
+            {actionButton("Apply", () => void fetchData(), { primary: true, disabled: loading })}
             {actionButton(
               "Reset",
               () => {
@@ -922,6 +957,7 @@ export default function OwnerStaffSummaryPage() {
                 setFromDate(t);
                 setToDate(t);
                 setSelectedStaffId("ALL");
+                void fetchData(t, t);
               },
               { disabled: loading }
             )}
@@ -945,6 +981,41 @@ export default function OwnerStaffSummaryPage() {
           </div>
         )}
 
+        {loadedRange && !loading && (fromDate !== loadedRange.from || toDate !== loadedRange.to) &&
+          <p role="alert">Dates changed. Click Apply to load a new report before reviewing or using totals.</p>}
+        {loadedRange && loadedRange.from === fromDate && loadedRange.to === toDate && !loading &&
+          pendingDevice.some(row => selectedStaffId === "ALL" || row.clock.staff_id === selectedStaffId) && (
+          <section id="unrostered" aria-label="Unrostered device clocks" style={{ background: CARD_BG, border: `1px solid ${BORDER}`, borderRadius: 12, marginBottom: 16, padding: 16 }}>
+            <h2>Unrostered device clocks</h2>
+            <p>Review completed clocks before paying. Confirm unpaid break minutes and the rate that applied on the work date to include a clock in this report only. Nothing is saved or paid.</p>
+            {!loadedRange.manualAvailable && <p role="alert">Manual records could not be verified. Reload before including unrostered work.</p>}
+            {pendingDevice.filter(row => selectedStaffId === "ALL" || row.clock.staff_id === selectedStaffId).map(row => {
+              const id = row.clock.id;
+              const input = clockReviews[id] ?? { breaks: "", rate: "", included: false };
+              const estimate = confirmedClockEstimate(row, input.breaks, input.rate);
+              const update = (next: Partial<typeof input>) => setClockReviews(current => ({
+                ...current, [id]: { ...input, ...next },
+              }));
+              return <div key={id} style={{ borderTop: `1px solid ${BORDER}`, padding: "12px 0" }}>
+                <strong>{staffLabel(row.clock.staff_id)} · {row.date}</strong>
+                <p>{Number.isFinite(row.start) ? melbourneTime(row.start) : "—"} – {Number.isFinite(row.end) ? melbourneTime(row.end) : "—"} Melbourne · {(row.minutes / 60).toFixed(2)}h before breaks</p>
+                {row.blocked ? <p>{row.blocked} Not included.</p> : loadedRange.manualAvailable && (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <label>Unpaid break minutes <input inputMode="numeric" size={4} placeholder="0 if none" value={input.breaks}
+                      onChange={e => update({ breaks: e.target.value, included: false })} /></label>
+                    <label>Hourly rate (AUD) <input inputMode="decimal" size={6} value={input.rate}
+                      onChange={e => update({ rate: e.target.value, included: false })} /></label>
+                    {input.included ? actionButton("Remove from report", () => update({ included: false })) :
+                      actionButton("Include in report", () => update({ included: true }), { disabled: !estimate })}
+                    {input.included && estimate && <strong>Included: {estimate.hours.toFixed(2)}h · {money(estimate.pay)}</strong>}
+                  </div>
+                )}
+              </div>;
+            })}
+          </section>
+        )}
+
+        {currentReport && <>
         <div
           style={{
             border: `1px solid ${BORDER}`,
@@ -1000,7 +1071,7 @@ export default function OwnerStaffSummaryPage() {
                 minWidth: 140,
               }}
             >
-              <div style={{ fontSize: 12, color: MUTED }}>Total pay</div>
+              <div style={{ fontSize: 12, color: MUTED }}>{reviewedDeviceRows.length ? "Estimated pay (includes reviewed device clocks)" : "Total pay"}</div>
               <div style={{ fontWeight: 800, fontSize: 18, color: WAK_RED }}>
                 {money(overallSummary.totalPay)}
               </div>
@@ -1208,6 +1279,7 @@ export default function OwnerStaffSummaryPage() {
             })}
           </div>
         )}
+        </>}
       </div>
     </div>
   );

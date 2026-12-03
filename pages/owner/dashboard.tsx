@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/router";
 import { supabase } from "../../lib/supabaseClient";
-import { loadManualWork, manualPay, manualReplacesRoster } from "../../lib/manualWork";
+import { confirmedRosterReplaces, loadManualWork, manualPay, manualReplacesRoster } from "../../lib/manualWork";
 import { melbourneDate } from "../../lib/rosterCalendar";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
 import {
@@ -361,7 +361,7 @@ export default function OwnerDashboard() {
     const detailed = (shiftRows || []).flatMap((shift: any) => {
       const clock = findClockForShift(shift);
       const actual = clock && ((clock.clock_in_at && clock.clock_out_at) || (clock.adjusted_clock_in_at && clock.adjusted_clock_out_at));
-      if (!actual && added.some(record => manualReplacesRoster(record.row, shift))) return [];
+      if (added.some(record => confirmedRosterReplaces(record.row, shift) || (!actual && manualReplacesRoster(record.row, shift)))) return [];
       const mins = getPayrollMinutes(shift, clock);
       const hours = round2(mins / 60);
       const dayType = getDayTypeByISO(shift.shift_start);

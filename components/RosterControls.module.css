@@ -59,6 +59,33 @@
 .attendance h1, .attendance header p { margin: 0; }
 .workCard { display: grid; gap: 5px; border: 1px solid #e0e8f0; padding: 12px; border-radius: 11px; overflow-wrap: anywhere; }
 .workCard button { justify-self: start; }
+.clockHeading { margin: 0 0 10px; }
+.clockHeading h1 { font-size: clamp(1.45rem, 5vw, 2rem); }
+.clockHeading a, .clockWarning a { color: #1e5a9e; }
+.clockRows { list-style: none; padding: 0; margin: 8px 0; }
+.clockRow { display: flex; align-items: start; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px;
+  padding: 9px 0; border-bottom: 1px solid #edf0f4; overflow-wrap: anywhere; }
+.clockRow:last-child { border-bottom: 0; }
+.clockRow small { display: block; color: #46576d; }
+.clockRow [role=alert] { width: 100%; color: #8b2b22; }
+.clockPick { display: flex; align-items: center; gap: 9px; cursor: pointer; min-height: 44px; min-width: 0; }
+.clockPick input { inline-size: 1.125rem; block-size: 1.125rem; accent-color: #1e5a9e; }
+.clockDetail summary, .clockTextButton { min-height: 44px; align-content: center; color: #1e5a9e; cursor: pointer; }
+.clockDetail:not([open]) { margin-left: auto; }
+.clockRow .clockDetail[open] { flex: 1 1 100%; display: grid; gap: 5px; }
+.clockDetail p { margin: 4px 0; }
+.clockTextButton { background: transparent; border: 0; font: inherit; font-size: .88rem; padding-inline: 3px; }
+.clockWarning { margin: 9px 0 0; color: #795013; }
+.attendance .primary:disabled, .clockTextButton:disabled { opacity: .5; cursor: default; }
+.clockTextButton:focus-visible, .clockDetail summary:focus-visible, .clockPick input:focus-visible { outline: 2px solid #1e5a9e; outline-offset: 2px; }
+.clockFilters select { min-height: 44px; border: 1px solid #c8d5e4; border-radius: 9px; color: #1e4b7d; background: white; font: inherit; }
+.clockCompactNav { display: none; }
+@media (max-width: 460px) {
+  .clockFilters button { white-space: nowrap; font-size: .88rem; }
+  .clockFilters input[type=date] { width: 8.25rem; font-size: .88rem; }
+  .clockWideNav { display: none; }
+  .clockCompactNav { display: block; min-width: 21px; font-size: 1.15rem; line-height: 1; }
+}
 .controls [aria-pressed=true] { background: #e8f2ff; border-color: #1e5a9e; }
 .coverage [data-tone=unset], .coverageCompact [data-tone=unset] { color: #536473; background: #eef2f6; }
 .coverage summary, .coverageCompact summary, .staffingEditor summary { cursor: pointer; }

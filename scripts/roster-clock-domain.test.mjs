@@ -15,7 +15,56 @@ registerHooks({
 const { clockDates, rosterBounds, rosterShiftTimes } = await import("../lib/rosterCalendar.ts");
 const { availabilityTimes, unavailableLabel, workRangesOverlap, isLegacyLeave } = await import("../lib/rosterAvailability.ts");
 const { staffingForDate } = await import("../lib/rosterStaffing.ts");
-const { manualPay, manualReplacesRoster } = await import("../lib/manualWork.ts");
+const { manualPay, manualReplacesRoster, confirmedRosterReplaces } = await import("../lib/manualWork.ts");
+const { rosterAttendanceIssue, sameRosterAttendance, ROSTER_ATTENDANCE_NOTE } = await import("../lib/rosterAttendance.ts");
+const { unrosteredClocks, confirmedClockEstimate } = await import("../lib/deviceClockReview.ts");
+
+test("three unrostered device clocks survive review without invented roster work, including Friday versus Saturday", () => {
+  const clocks = [
+    { id: 1, staff_id: "a", clock_in_at: "2026-11-27T06:01:00Z", clock_out_at: "2026-11-27T10:03:00Z", shift_id: null },
+    { id: 2, staff_id: "b", clock_in_at: "2026-11-27T23:44:00Z", clock_out_at: "2026-11-28T06:01:00Z", shift_id: null },
+    { id: 3, staff_id: "c", clock_in_at: "2026-11-28T06:00:00Z", clock_out_at: "2026-11-28T10:00:00Z", shift_id: null },
+  ];
+  const get = (from, to) => unrosteredClocks(clocks, [], [], new Set(), from, to);
+  const friday = get("2026-11-27", "2026-11-27");
+  const saturday = get("2026-11-28", "2026-11-28");
+  assert.deepEqual(friday.map(x => x.minutes), [242]);
+  assert.deepEqual(saturday.map(x => x.minutes), [377, 240]);
+  assert.equal(confirmedClockEstimate(friday[0], "", "30"), null);
+  assert.equal(confirmedClockEstimate(friday[0], "0", ""), null);
+  assert.deepEqual(confirmedClockEstimate(friday[0], "0", "30"), { hours: 4.03, rate: 30, pay: 121 });
+});
+
+test("device clock estimates block overlaps, linked/consumed clocks and open records", () => {
+  const base = { id: 1, staff_id: "a", clock_in_at: "2026-11-27T06:00:00Z", clock_out_at: "2026-11-27T10:00:00Z", shift_id: null };
+  const scan = (clocks, shifts = [], manual = [], claimed = new Set()) =>
+    unrosteredClocks(clocks, shifts, manual, claimed, "2026-11-27", "2026-11-27");
+  assert.deepEqual(scan([base], [], [], new Set([base.id])), []);
+  assert.match(scan([{ ...base, shift_id: 9 }])[0].blocked, /roster/);
+  assert.equal(scan([base], [{ ...base, shift_start: base.clock_out_at, shift_end: "2026-11-27T11:00:00Z" }])[0].blocked, null);
+  assert.match(scan([base], [{ ...base, shift_start: base.clock_in_at, shift_end: base.clock_out_at }])[0].blocked, /roster/);
+  assert.match(scan([base], [], [{ ...base, actual_start_at: base.clock_in_at, actual_end_at: base.clock_out_at }])[0].blocked, /manual/);
+  assert.match(scan([base, { ...base, id: 2 }])[0].blocked, /overlap/);
+  assert.match(scan([{ ...base, clock_out_at: null }])[0].blocked, /Clock-out/);
+  assert.equal(confirmedClockEstimate(scan([base, { ...base, id: 2 }])[0], "0", "30"), null);
+});
+
+test("quick confirmation uses only a completed simple roster and snapshots breaks and pay rate", () => {
+  const shift = { id: 7, staff_id: "a", shift_start: "2026-11-27T06:00:00Z", shift_end: "2026-11-27T10:00:00Z",
+    parent_shift_id: null, covered_by_staff_id: null, shift_status: "SCHEDULED", break_minutes: 15, hourly_rate: 24 };
+  const now = Date.parse("2026-11-27T10:00:00Z");
+  assert.equal(rosterAttendanceIssue(shift, false, now), null);
+  assert.match(rosterAttendanceIssue(shift, false, now - 1), /not finished/);
+  assert.match(rosterAttendanceIssue(shift, true, now), /cover/);
+  assert.match(rosterAttendanceIssue({ ...shift, shift_status: "CANCELLED" }, false, now), /status/);
+  assert.match(rosterAttendanceIssue({ ...shift, hourly_rate: null }, false, now), /pay rate/);
+  assert.equal(sameRosterAttendance(shift, { ...shift, break_minutes: 0 }), false);
+  const row = { staff_id: "a", matched_shift_id: 7, actual_start_at: shift.shift_start, actual_end_at: shift.shift_end,
+    status: "READY", reason_note: ROSTER_ATTENDANCE_NOTE };
+  assert.equal(confirmedRosterReplaces(row, shift), true);
+  assert.equal(confirmedRosterReplaces({ ...row, status: "NEEDS_REVIEW" }, shift), false);
+  assert.equal(confirmedRosterReplaces({ ...row, reason_note: "wrong type" }, shift), false);
+});
 
 test("Payroll Week always spans Thursday–Wednesday, including end date and year rollover", () => {
   assert.deepEqual(clockDates("2027-01-01", "week"), { start: "2026-12-31", end: "2027-01-06" });
