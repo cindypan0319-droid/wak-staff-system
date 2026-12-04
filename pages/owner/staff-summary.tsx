@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
 import { confirmedRosterReplaces, loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
-import { isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterWeekday } from "../../lib/rosterCalendar";
+import { clockDates, isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterWeekday, shiftRosterDate } from "../../lib/rosterCalendar";
 import { rosterRateColumn } from "../../lib/rosterCreateRate";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
 import { confirmedClockEstimate, unrosteredClocks } from "../../lib/deviceClockReview";
+import { devicePayrollRate, type StaffPayrollRate } from "../../lib/payrollDeviceRate";
 
 type ShiftStatus =
   | "SCHEDULED"
@@ -42,14 +43,6 @@ type Profile = {
   is_active?: boolean | null;
 };
 
-type StaffPayRate = {
-  staff_id: string;
-  weekday_rate: number | null;
-  saturday_rate: number | null;
-  sunday_rate: number | null;
-  holiday_rate: number | null;
-};
-
 type LeaveRecord = {
   id: number;
   staff_id: string;
@@ -76,6 +69,7 @@ type DayType =
   | "SATURDAY"
   | "SUNDAY"
   | "PUBLIC_HOLIDAY"
+  | "RATE_REVIEW"
   | "SICK_LEAVE"
   | "ANNUAL_LEAVE";
 
@@ -102,10 +96,6 @@ function minutesBetween(aISO: string | null | undefined, bISO: string | null | u
   const b = new Date(bISO).getTime();
   if (Number.isNaN(a) || Number.isNaN(b)) return null;
   return Math.max(0, Math.round((b - a) / 60000));
-}
-
-function todayDateInputValue() {
-  return melbourneDate();
 }
 
 function isClockInsideSelectedLocalDates(clock: TimeClock, fromDate: string, toDate: string) {
@@ -309,6 +299,7 @@ function dayTypeLabel(dayType: DayType) {
   if (dayType === "PUBLIC_HOLIDAY") return "Public Holiday";
   if (dayType === "SICK_LEAVE") return "Sick Leave";
   if (dayType === "ANNUAL_LEAVE") return "Annual Leave";
+  if (dayType === "RATE_REVIEW") return "Needs rate review";
   return "Weekday";
 }
 
@@ -320,7 +311,8 @@ export default function OwnerStaffSummaryPage() {
   const isOwner = viewerRole === "OWNER";
   const [manualWork, setManualWork] = useState<ManualWork[]>([]);
   const [loadedRange, setLoadedRange] = useState<{ from: string; to: string; manualAvailable: boolean }>();
-  const [clockReviews, setClockReviews] = useState<Record<number, { breaks: string; rate: string; included: boolean }>>({});
+  const [clockReviews, setClockReviews] = useState<Record<number, number>>({});
+  const [breakEdits, setBreakEdits] = useState<Record<number, string>>({});
 
   async function loadPermission() {
     setAuthLoading(true);
@@ -354,18 +346,18 @@ export default function OwnerStaffSummaryPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const [fromDate, setFromDate] = useState<string>(todayDateInputValue());
-  const [toDate, setToDate] = useState<string>(todayDateInputValue());
+  const [{ start: fromDate, end: toDate }, setDates] = useState(() => clockDates(melbourneDate(), "week"));
   const [selectedStaffId, setSelectedStaffId] = useState<string>("ALL");
   const currentReport = loadedRange?.from === fromDate && loadedRange?.to === toDate;
 
   const [loading, setLoading] = useState(false);
+  const requestId = useRef(0);
   const [msg, setMsg] = useState("");
 
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [clocks, setClocks] = useState<TimeClock[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [payRates, setPayRates] = useState<StaffPayRate[]>([]);
+  const [payRates, setPayRates] = useState<StaffPayrollRate[]>([]);
   const [leaveRows, setLeaveRows] = useState<LeaveRecord[]>([]);
 
   const nameById = useMemo(() => {
@@ -379,7 +371,7 @@ export default function OwnerStaffSummaryPage() {
   const weekdayRateByStaff = useMemo(() => {
     const map: Record<string, number> = {};
     for (const r of payRates) {
-      map[r.staff_id] = Number(r.weekday_rate ?? 0);
+      if (r.weekday_rate != null && Number.isFinite(r.weekday_rate)) map[r.staff_id] = r.weekday_rate;
     }
     return map;
   }, [payRates]);
@@ -399,10 +391,12 @@ export default function OwnerStaffSummaryPage() {
       return;
     }
 
+    const id = ++requestId.current;
     setLoading(true);
     setMsg("");
     setLoadedRange(undefined);
     setClockReviews({});
+    setBreakEdits({});
 
     try {
       const { startISO, endISO } = rosterBounds(from, to);
@@ -429,7 +423,8 @@ export default function OwnerStaffSummaryPage() {
 
         supabase.from("profiles").select("*").order("full_name", { ascending: true }),
 
-        supabase.from("staff_pay_rates").select("staff_id, weekday_rate, saturday_rate, sunday_rate, holiday_rate"),
+        supabase.from("staff_pay_rates").select("staff_id, weekday_rate, saturday_rate, sunday_rate, holiday_rate, updated_at")
+          .eq("store_id", "MOOROOLBARK"),
 
         supabase
           .from("staff_unavailability")
@@ -440,10 +435,10 @@ export default function OwnerStaffSummaryPage() {
         loadManualWork(supabase, "MOOROOLBARK", from, to).catch(() => null),
       ]);
 
+      if (id !== requestId.current) return;
       if (shiftRes.error) return setMsg("Error fetching shifts: " + shiftRes.error.message);
       if (clockRes.error) return setMsg("Error fetching time_clock: " + clockRes.error.message);
       if (profileRes.error) return setMsg("Error fetching profiles: " + profileRes.error.message);
-      if (rateRes.error) return setMsg("Error fetching pay rates: " + rateRes.error.message);
       if (leaveRes.error) return setMsg("Error fetching leave: " + leaveRes.error.message);
 
       setShifts((shiftRes.data ?? []) as any);
@@ -453,11 +448,14 @@ export default function OwnerStaffSummaryPage() {
       setLeaveRows((leaveRes.data ?? []) as any);
       setManualWork(manual ?? []);
       setLoadedRange({ from, to, manualAvailable: manual !== null });
-      if (!manual) setMsg("Manual work is unavailable. Payroll totals may be incomplete.");
+      if (!manual || rateRes.error) setMsg([
+        !manual ? "Manual work is unavailable. Payroll totals may be incomplete." : "",
+        rateRes.error ? "Pay settings are unavailable. Hours are still shown; check amounts before paying." : "",
+      ].filter(Boolean).join(" "));
     } catch (e: any) {
-      setMsg("Error: " + (e?.message ?? String(e)));
+      if (id === requestId.current) setMsg("Error: " + (e?.message ?? String(e)));
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   }
 
@@ -466,12 +464,18 @@ export default function OwnerStaffSummaryPage() {
       const params = new URLSearchParams(window.location.search);
       const from = params.get("from"), to = params.get("to");
       if (isRosterDate(from) && isRosterDate(to) && from <= to) {
-        setFromDate(from); setToDate(to);
+        setDates({ start: from, end: to });
         void fetchData(from, to);
       } else void fetchData();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authLoading, viewerRole]);
+
+  function goToPayrollWeek(anchor: string, offset = 0) {
+    const next = clockDates(shiftRosterDate(anchor, offset), "week");
+    setDates(next);
+    void fetchData(next.start, next.end);
+  }
 
   function findClockForShift(shift: Shift) {
     const byId = clocks.find((c) => c.shift_id === shift.id);
@@ -544,10 +548,10 @@ export default function OwnerStaffSummaryPage() {
     // roster leave
     if (leave) {
       const leaveType = getLeaveCategory(leave.reason);
-      const rate = Number(weekdayRateByStaff[shift.staff_id] ?? 0);
+      const rate = weekdayRateByStaff[shift.staff_id] ?? null;
       const dayType: DayType = leaveType === "ANNUAL_LEAVE" ? "ANNUAL_LEAVE" : "SICK_LEAVE";
       const payrollHours = round2(rosterWorkMin / 60);
-      const pay = round2(payrollHours * rate);
+      const pay = rate == null ? null : round2(payrollHours * rate);
 
       return {
         dayType,
@@ -618,16 +622,21 @@ export default function OwnerStaffSummaryPage() {
     // The existing roster matcher depends on the loaded clocks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clocks, shifts, manualWork, loadedRange]);
-  const reviewedDeviceRows = useMemo(() => pendingDevice.flatMap(row => {
-    if (!loadedRange?.manualAvailable || (selectedStaffId !== "ALL" && row.clock.staff_id !== selectedStaffId)) return [];
-    const input = clockReviews[row.clock.id];
-    const estimate = input?.included ? confirmedClockEstimate(row, input.breaks, input.rate) : null;
-    if (!estimate) return [];
-    const weekday = rosterWeekday(row.date);
-    const dayType: DayType = rosterRateColumn(row.date, "clock") === "holiday_rate" ? "PUBLIC_HOLIDAY" :
-      weekday === 6 ? "SATURDAY" : weekday === 0 ? "SUNDAY" : "WEEKDAY";
-    return [{ staffId: row.clock.staff_id, dayType, rate: estimate.rate, payrollHours: estimate.hours, pay: estimate.pay }];
-  }), [pendingDevice, loadedRange, selectedStaffId, clockReviews]);
+  const deviceRows = useMemo(() => {
+    const ratesByStaff = new Map<string, StaffPayrollRate[]>();
+    for (const rate of payRates) ratesByStaff.set(rate.staff_id, [...(ratesByStaff.get(rate.staff_id) ?? []), rate]);
+    return pendingDevice.filter(row => selectedStaffId === "ALL" || row.clock.staff_id === selectedStaffId).map(row => ({
+      ...row, rateInfo: devicePayrollRate(row.date, row.start, ratesByStaff.get(row.clock.staff_id) ?? []),
+    }));
+  }, [pendingDevice, selectedStaffId, payRates]);
+  const reviewedDeviceRows = useMemo(() => deviceRows.flatMap(row => {
+    const breaks = clockReviews[row.clock.id];
+    const estimate = !loadedRange?.manualAvailable || breaks === undefined ? null : confirmedClockEstimate(row, breaks, row.rateInfo.rate);
+    return estimate ? [{ staffId: row.clock.staff_id, dayType: row.rateInfo.day,
+      rate: estimate.rate, payrollHours: estimate.hours, pay: estimate.pay }] : [];
+  }), [deviceRows, loadedRange, clockReviews]);
+  const pendingClockHours = deviceRows.reduce((total, row) => total + (row.minutes > 0 && !row.blocked &&
+    clockReviews[row.clock.id] === undefined ? row.minutes / 60 : 0), 0);
 
   const rows = useMemo(() => {
     const added = manualPay(manualWork.filter(row => selectedStaffId === "ALL" || selectedStaffId === row.staff_id), clocks);
@@ -654,6 +663,8 @@ export default function OwnerStaffSummaryPage() {
     })];
   }, [filteredShifts, clocks, leaveRows, weekdayRateByStaff, manualWork, selectedStaffId]);
   const visibleRows = useMemo(() => [...rows, ...reviewedDeviceRows], [rows, reviewedDeviceRows]);
+  const ratePending = visibleRows.some(row => (row.payrollHours ?? 0) > 0 && row.pay == null);
+  const hasKnownPay = visibleRows.some(row => (row.payrollHours ?? 0) > 0 && row.pay != null);
 
   const overallSummary = useMemo(() => {
     let totalHours = 0;
@@ -680,7 +691,7 @@ export default function OwnerStaffSummaryPage() {
           dayType: DayType;
           rate: number | null;
           hours: number;
-          pay: number;
+          pay: number | null;
         }[];
       }
     > = {};
@@ -706,17 +717,17 @@ export default function OwnerStaffSummaryPage() {
       );
 
       const h = Number(r.payrollHours ?? 0);
-      const p = Number(r.pay ?? 0);
+      const p = r.pay == null ? null : Number(r.pay);
 
       if (existing) {
         existing.hours = round2(existing.hours + h);
-        existing.pay = round2(existing.pay + p);
+        existing.pay = existing.pay == null || p == null ? null : round2(existing.pay + p);
       } else {
         map[staffId].groups.push({
           dayType: r.dayType,
           rate: r.rate ?? null,
           hours: round2(h),
-          pay: round2(p),
+          pay: p == null ? null : round2(p),
         });
       }
     }
@@ -728,6 +739,7 @@ export default function OwnerStaffSummaryPage() {
       PUBLIC_HOLIDAY: 4,
       SICK_LEAVE: 5,
       ANNUAL_LEAVE: 6,
+      RATE_REVIEW: 7,
     };
 
     return Object.values(map)
@@ -896,12 +908,19 @@ export default function OwnerStaffSummaryPage() {
           }}
         >
           <div style={{ marginBottom: 14 }}>
-            <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Filters</h2>
+            <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Pay period</h2>
             <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-              Select a date range and optional staff filter, then apply.
+              {isRosterDate(fromDate) && isRosterDate(toDate)
+                ? `${rosterDateLabel(fromDate)}${fromDate === toDate ? "" : ` – ${rosterDateLabel(toDate)}`} · Melbourne`
+                : "Choose a start and end date."}
             </div>
           </div>
 
+          <div aria-label="Payroll week navigation" style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+            {actionButton("Previous Payroll Week", () => goToPayrollWeek(loadedRange?.from ?? fromDate, -7), { disabled: loading || !isRosterDate(loadedRange?.from ?? fromDate) })}
+            {actionButton("This Payroll Week", () => goToPayrollWeek(melbourneDate()), { disabled: loading })}
+            {actionButton("Next Payroll Week", () => goToPayrollWeek(loadedRange?.from ?? fromDate, 7), { disabled: loading || !isRosterDate(loadedRange?.from ?? fromDate) })}
+          </div>
           <div
             style={{
               display: "flex",
@@ -910,31 +929,10 @@ export default function OwnerStaffSummaryPage() {
               flexWrap: "wrap",
             }}
           >
-            <div>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>From</div>
-              <input
-                type="date"
-                value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
-                disabled={loading}
-                style={inputStyle(160)}
-              />
-            </div>
-
-            <div>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>To (inclusive)</div>
-              <input
-                type="date"
-                value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
-                disabled={loading}
-                style={inputStyle(160)}
-              />
-            </div>
-
-            <div style={{ minWidth: 220 }}>
-              <div style={{ fontSize: 12, color: MUTED, marginBottom: 6 }}>Staff</div>
+            <label style={{ width: 220, maxWidth: "100%", fontSize: 13, color: MUTED }}>
+              Staff
               <select
+                aria-label="Staff"
                 value={selectedStaffId}
                 onChange={(e) => setSelectedStaffId(e.target.value)}
                 disabled={loading}
@@ -947,23 +945,19 @@ export default function OwnerStaffSummaryPage() {
                   </option>
                 ))}
               </select>
-            </div>
-
-            {actionButton("Apply", () => void fetchData(), { primary: true, disabled: loading })}
-            {actionButton(
-              "Reset",
-              () => {
-                const t = todayDateInputValue();
-                setFromDate(t);
-                setToDate(t);
-                setSelectedStaffId("ALL");
-                void fetchData(t, t);
-              },
-              { disabled: loading }
-            )}
-
-            {loading && <span style={{ color: MUTED, fontWeight: 700 }}>Loading...</span>}
+            </label>
+            {loading && <span role="status" style={{ color: MUTED }}>Loading…</span>}
           </div>
+          <details style={{ marginTop: 12 }}>
+            <summary style={{ color: WAK_BLUE, cursor: "pointer" }}>Custom dates</summary>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginTop: 8 }}>
+              <label style={{ fontSize: 13, color: MUTED }}>From <input type="date" aria-label="From" value={fromDate} disabled={loading}
+                onChange={e => setDates({ start: e.target.value, end: toDate })} style={inputStyle(154)} /></label>
+              <label style={{ fontSize: 13, color: MUTED }}>To (inclusive) <input type="date" aria-label="To (inclusive)" value={toDate} min={fromDate} disabled={loading}
+                onChange={e => setDates({ start: fromDate, end: e.target.value })} style={inputStyle(154)} /></label>
+              {actionButton("Apply", () => void fetchData(), { disabled: loading })}
+            </div>
+          </details>
         </div>
 
         {msg && (
@@ -984,31 +978,43 @@ export default function OwnerStaffSummaryPage() {
         {loadedRange && !loading && (fromDate !== loadedRange.from || toDate !== loadedRange.to) &&
           <p role="alert">Dates changed. Click Apply to load a new report before reviewing or using totals.</p>}
         {loadedRange && loadedRange.from === fromDate && loadedRange.to === toDate && !loading &&
-          pendingDevice.some(row => selectedStaffId === "ALL" || row.clock.staff_id === selectedStaffId) && (
+          deviceRows.length > 0 && (
           <section id="unrostered" aria-label="Unrostered device clocks" style={{ background: CARD_BG, border: `1px solid ${BORDER}`, borderRadius: 12, marginBottom: 16, padding: 16 }}>
             <h2>Unrostered device clocks</h2>
-            <p>Review completed clocks before paying. Confirm unpaid break minutes and the rate that applied on the work date to include a clock in this report only. Nothing is saved or paid.</p>
+            <p>{pendingClockHours > 0 ? `${pendingClockHours.toFixed(2)}h recorded before breaks, awaiting review. ` : ""}
+              Use the recorded hours or deduct an unpaid break. The report uses the existing pay rate when available. Nothing is saved or paid.</p>
             {!loadedRange.manualAvailable && <p role="alert">Manual records could not be verified. Reload before including unrostered work.</p>}
-            {pendingDevice.filter(row => selectedStaffId === "ALL" || row.clock.staff_id === selectedStaffId).map(row => {
+            {deviceRows.map(row => {
               const id = row.clock.id;
-              const input = clockReviews[id] ?? { breaks: "", rate: "", included: false };
-              const estimate = confirmedClockEstimate(row, input.breaks, input.rate);
-              const update = (next: Partial<typeof input>) => setClockReviews(current => ({
-                ...current, [id]: { ...input, ...next },
-              }));
+              const applied = clockReviews[id];
+              const edited = breakEdits[id] ?? "";
+              const withBreak = /^\d+$/.test(edited) ? confirmedClockEstimate(row, Number(edited), row.rateInfo.rate) : null;
+              const withNoBreak = confirmedClockEstimate(row, 0, row.rateInfo.rate);
+              const estimate = applied === undefined ? null : confirmedClockEstimate(row, applied, row.rateInfo.rate);
+              const include = (minutes: number) => setClockReviews(current => ({ ...current, [id]: minutes }));
+              const remove = () => setClockReviews(({ [id]: _, ...rest }) => rest);
+              const time = row.minutes > 0 && row.minutes < 1 ? "Less than 1 minute" : `${(row.minutes / 60).toFixed(2)}h before breaks`;
               return <div key={id} style={{ borderTop: `1px solid ${BORDER}`, padding: "12px 0" }}>
                 <strong>{staffLabel(row.clock.staff_id)} · {row.date}</strong>
-                <p>{Number.isFinite(row.start) ? melbourneTime(row.start) : "—"} – {Number.isFinite(row.end) ? melbourneTime(row.end) : "—"} Melbourne · {(row.minutes / 60).toFixed(2)}h before breaks</p>
-                {row.blocked ? <p>{row.blocked} Not included.</p> : loadedRange.manualAvailable && (
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <label>Unpaid break minutes <input inputMode="numeric" size={4} placeholder="0 if none" value={input.breaks}
-                      onChange={e => update({ breaks: e.target.value, included: false })} /></label>
-                    <label>Hourly rate (AUD) <input inputMode="decimal" size={6} value={input.rate}
-                      onChange={e => update({ rate: e.target.value, included: false })} /></label>
-                    {input.included ? actionButton("Remove from report", () => update({ included: false })) :
-                      actionButton("Include in report", () => update({ included: true }), { disabled: !estimate })}
-                    {input.included && estimate && <strong>Included: {estimate.hours.toFixed(2)}h · {money(estimate.pay)}</strong>}
-                  </div>
+                <p>{Number.isFinite(row.start) ? melbourneTime(row.start) : "—"} – {Number.isFinite(row.end) ? melbourneTime(row.end) : "—"} Melbourne · {time}</p>
+                {row.blocked ? <p>{row.blocked} Not included.</p> : !withNoBreak ? <p>Check the short clock before including time.</p> : loadedRange.manualAvailable && (
+                  <>
+                    <p>{row.rateInfo.issue ?? `${dayTypeLabel(row.rateInfo.day)} rate: ${money(row.rateInfo.rate!)}/h · From employee pay settings`}</p>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      {estimate ? <>
+                        <strong>Included: {estimate.hours.toFixed(2)}h · {estimate.pay == null ? "pay pending rate review" : money(estimate.pay)}</strong>
+                        {actionButton("Undo", remove)}
+                      </> : <>
+                        {actionButton("Use clocked time (no break)", () => include(0))}
+                        <details>
+                          <summary style={{ color: WAK_BLUE, cursor: "pointer" }}>Deduct a break</summary>
+                          <label>Unpaid break minutes <input inputMode="numeric" size={4} value={edited}
+                            onChange={e => setBreakEdits(current => ({ ...current, [id]: e.target.value }))} /></label>
+                          {actionButton("Use adjusted hours", () => include(Number(edited)), { disabled: !withBreak })}
+                        </details>
+                      </>}
+                    </div>
+                  </>
                 )}
               </div>;
             })}
@@ -1071,9 +1077,11 @@ export default function OwnerStaffSummaryPage() {
                 minWidth: 140,
               }}
             >
-              <div style={{ fontSize: 12, color: MUTED }}>{reviewedDeviceRows.length ? "Estimated pay (includes reviewed device clocks)" : "Total pay"}</div>
+              <div style={{ fontSize: 12, color: MUTED }}>{ratePending
+                ? hasKnownPay ? "Known pay · some rates pending" : "Estimated pay"
+                : reviewedDeviceRows.length ? "Estimated pay" : "Total pay"}</div>
               <div style={{ fontWeight: 800, fontSize: 18, color: WAK_RED }}>
-                {money(overallSummary.totalPay)}
+                {ratePending && !hasKnownPay ? "Rate pending" : money(overallSummary.totalPay)}
               </div>
             </div>
           </div>
@@ -1096,7 +1104,8 @@ export default function OwnerStaffSummaryPage() {
           <div style={{ display: "grid", gap: 14 }}>
             {summaryByStaff.map((staff) => {
               const staffTotalHours = round2(staff.groups.reduce((sum, g) => sum + g.hours, 0));
-              const staffTotalPay = round2(staff.groups.reduce((sum, g) => sum + g.pay, 0));
+              const staffTotalPay = round2(staff.groups.reduce((sum, g) => sum + (g.pay ?? 0), 0));
+              const hasUnknownPay = staff.groups.some(g => g.pay == null);
 
               return (
                 <div
@@ -1151,8 +1160,8 @@ export default function OwnerStaffSummaryPage() {
                         <div style={{ fontWeight: 800, color: WAK_BLUE }}>{staffTotalHours.toFixed(2)}h</div>
                       </div>
                       <div style={{ minWidth: 100 }}>
-                        <div style={{ fontSize: 12, color: MUTED }}>Pay</div>
-                        <div style={{ fontWeight: 800, color: WAK_RED }}>{money(staffTotalPay)}</div>
+                        <div style={{ fontSize: 12, color: MUTED }}>{hasUnknownPay ? "Known pay" : "Pay"}</div>
+                        <div style={{ fontWeight: 800, color: WAK_RED }}>{hasUnknownPay && !staff.groups.some(g => g.pay != null) ? "Rate pending" : money(staffTotalPay)}</div>
                       </div>
                     </div>
                   </div>
@@ -1267,7 +1276,7 @@ export default function OwnerStaffSummaryPage() {
                                 verticalAlign: "middle",
                               }}
                             >
-                              {money(group.pay)}
+                              {group.pay == null ? "Rate pending" : money(group.pay)}
                             </td>
                           </tr>
                         ))}
