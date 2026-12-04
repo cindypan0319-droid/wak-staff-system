@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
-import { confirmedRosterReplaces, loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
+import { hasClockConflict, loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
 import { clockDates, isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterWeekday, shiftRosterDate } from "../../lib/rosterCalendar";
 import { rosterRateColumn } from "../../lib/rosterCreateRate";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
-import { confirmedClockEstimate, unrosteredClocks } from "../../lib/deviceClockReview";
 import { devicePayrollRate, type StaffPayrollRate } from "../../lib/payrollDeviceRate";
+import { reconcilePayrollAttendance, type PayrollClock } from "../../lib/payrollAttendance";
 
 type ShiftStatus =
   | "SCHEDULED"
@@ -24,17 +24,10 @@ type Shift = {
   hourly_rate?: number | null;
   shift_status?: ShiftStatus | null;
   covered_by_staff_id?: string | null;
+  parent_shift_id?: number | null;
 };
 
-type TimeClock = {
-  id: number;
-  shift_id: number | null;
-  staff_id: string;
-  clock_in_at: string | null;
-  clock_out_at: string | null;
-  adjusted_clock_in_at?: string | null;
-  adjusted_clock_out_at?: string | null;
-};
+type TimeClock = PayrollClock;
 
 type Profile = {
   id: string;
@@ -72,6 +65,13 @@ type DayType =
   | "RATE_REVIEW"
   | "SICK_LEAVE"
   | "ANNUAL_LEAVE";
+type PayrollSource = "CLOCK" | "MANUAL" | "LEAVE" | "ROSTER";
+type PayrollLine = {
+  staffId: string; dayType: DayType; source: PayrollSource; payrollHours: number; rate: number | null; pay: number | null;
+};
+type AttendanceIssue = {
+  key: string; staffId: string; date: string; actual?: string; roster?: string; detail?: string; labels: string[];
+};
 
 const WAK_BLUE = "#1E5A9E";
 const WAK_RED = "#ED1C24";
@@ -122,14 +122,6 @@ function getDayTypeByISO(iso: string): "WEEKDAY" | "SATURDAY" | "SUNDAY" {
   if (day === 0) return "SUNDAY";
   if (day === 6) return "SATURDAY";
   return "WEEKDAY";
-}
-
-function overlaps(aStartISO: string, aEndISO: string, bStartISO: string, bEndISO: string) {
-  const aStart = new Date(aStartISO).getTime();
-  const aEnd = new Date(aEndISO).getTime();
-  const bStart = new Date(bStartISO).getTime();
-  const bEnd = new Date(bEndISO).getTime();
-  return aStart < bEnd && bStart < aEnd;
 }
 
 function getLeaveCategory(reason: string | null): "ANNUAL_LEAVE" | "SICK_LEAVE" | null {
@@ -303,6 +295,17 @@ function dayTypeLabel(dayType: DayType) {
   return "Weekday";
 }
 
+function showAttendanceTime(start: number, end: number) {
+  const label = (time: number) => Number.isFinite(time) ? melbourneTime(time) : "—";
+  return `${label(start)}–${label(end)}`;
+}
+
+function shiftDayType(shift: Shift): DayType {
+  const day = melbourneDate(Date.parse(shift.shift_start));
+  const date = `${day}T12:00:00`;
+  return isVictoriaPublicHolidayISO(date) ? "PUBLIC_HOLIDAY" : getDayTypeByISO(date);
+}
+
 export default function OwnerStaffSummaryPage() {
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState("");
@@ -311,8 +314,6 @@ export default function OwnerStaffSummaryPage() {
   const isOwner = viewerRole === "OWNER";
   const [manualWork, setManualWork] = useState<ManualWork[]>([]);
   const [loadedRange, setLoadedRange] = useState<{ from: string; to: string; manualAvailable: boolean }>();
-  const [clockReviews, setClockReviews] = useState<Record<number, number>>({});
-  const [breakEdits, setBreakEdits] = useState<Record<number, string>>({});
 
   async function loadPermission() {
     setAuthLoading(true);
@@ -395,29 +396,26 @@ export default function OwnerStaffSummaryPage() {
     setLoading(true);
     setMsg("");
     setLoadedRange(undefined);
-    setClockReviews({});
-    setBreakEdits({});
 
     try {
       const { startISO, endISO } = rosterBounds(from, to);
 
-      const clockWindowStart = new Date(new Date(startISO).getTime() - 6 * 60 * 60 * 1000).toISOString();
-      const clockWindowEnd = new Date(new Date(endISO).getTime() + 6 * 60 * 60 * 1000).toISOString();
+      const clockWindowStart = new Date(Date.parse(startISO) - 86400000).toISOString();
+      const clockWindowEnd = new Date(Date.parse(endISO) + 86400000).toISOString();
 
       const [shiftRes, clockRes, profileRes, rateRes, leaveRes, manual] = await Promise.all([
         readPayrollPages((first, last) => supabase
           .from("shifts")
           .select("*")
-          .gte("shift_start", startISO)
-          .lt("shift_start", endISO)
+          .lt("shift_start", clockWindowEnd)
+          .gt("shift_end", clockWindowStart)
           .order("shift_start", { ascending: true }).order("id")
           .range(first, last)),
 
         readPayrollPages((first, last) => supabase
           .from("time_clock")
           .select("*")
-          .gte("clock_in_at", clockWindowStart)
-          .lt("clock_in_at", clockWindowEnd)
+          .or(`and(clock_in_at.gte.${clockWindowStart},clock_in_at.lt.${clockWindowEnd}),and(adjusted_clock_in_at.gte.${clockWindowStart},adjusted_clock_in_at.lt.${clockWindowEnd})`)
           .order("clock_in_at", { ascending: true }).order("id")
           .range(first, last)),
 
@@ -432,7 +430,7 @@ export default function OwnerStaffSummaryPage() {
           .lt("start_at", endISO)
           .gt("end_at", startISO)
           .order("start_at", { ascending: true }),
-        loadManualWork(supabase, "MOOROOLBARK", from, to).catch(() => null),
+        loadManualWork(supabase, "MOOROOLBARK", shiftRosterDate(from, -1), shiftRosterDate(to, 1)).catch(() => null),
       ]);
 
       if (id !== requestId.current) return;
@@ -477,194 +475,116 @@ export default function OwnerStaffSummaryPage() {
     void fetchData(next.start, next.end);
   }
 
-  function findClockForShift(shift: Shift) {
-    const byId = clocks.find((c) => c.shift_id === shift.id);
-    if (byId) return byId;
-
-    const sStart = new Date(shift.shift_start).getTime();
-    const sEnd = new Date(shift.shift_end).getTime();
-    if (Number.isNaN(sStart) || Number.isNaN(sEnd)) return null;
-
-    const windowStart = sStart - 6 * 60 * 60 * 1000;
-    const windowEnd = sEnd + 6 * 60 * 60 * 1000;
-
-    const candidates = clocks
-      .filter((c) => c.staff_id === shift.staff_id && c.clock_in_at)
-      .filter((c) => {
-        const t = new Date(c.clock_in_at as string).getTime();
-        return t >= windowStart && t <= windowEnd;
-      });
-
-    if (candidates.length === 0) return null;
-
-    candidates.sort((a, b) => {
-      const ta = new Date(a.clock_in_at as string).getTime();
-      const tb = new Date(b.clock_in_at as string).getTime();
-      return Math.abs(ta - sStart) - Math.abs(tb - sStart);
-    });
-
-    return candidates[0];
-  }
-
-  function findLeaveForShift(shift: Shift) {
-    const matches = leaveRows.filter(
-      (l) =>
-        l.staff_id === shift.staff_id &&
-        overlaps(l.start_at, l.end_at, shift.shift_start, shift.shift_end) &&
-        getLeaveCategory(l.reason) !== null
-    );
-
-    if (matches.length === 0) return null;
-    return matches[0];
-  }
-
-  function getPayrollResult(shift: Shift, clock: TimeClock | null, leave: LeaveRecord | null) {
-    const status = normalizeShiftStatus((shift as any).shift_status);
-    const breakMin = shift.break_minutes ?? 0;
-
-    const rosterMin = minutesBetween(shift.shift_start, shift.shift_end);
-    const rawMin = clock ? minutesBetween(clock.clock_in_at, clock.clock_out_at) : null;
-
-    const adjIn = clock?.adjusted_clock_in_at ?? null;
-    const adjOut = clock?.adjusted_clock_out_at ?? null;
-    const adjMin = adjIn && adjOut ? minutesBetween(adjIn, adjOut) : null;
-
-    const rosterWorkMin = rosterMin !== null ? Math.max(0, rosterMin - breakMin) : 0;
-    const rawWorkMin = rawMin !== null ? Math.max(0, rawMin - breakMin) : null;
-    const adjWorkMin = adjMin !== null ? Math.max(0, adjMin - breakMin) : null;
-
-    // shift_status first
-    if (isNoHourStatus(status)) {
-      return {
-        dayType: null as DayType | null,
-        source: status,
-        payrollWorkMin: 0,
-        rate: null as number | null,
-        payrollHours: 0,
-        pay: 0,
-      };
-    }
-
-    // roster leave
-    if (leave) {
-      const leaveType = getLeaveCategory(leave.reason);
-      const rate = weekdayRateByStaff[shift.staff_id] ?? null;
-      const dayType: DayType = leaveType === "ANNUAL_LEAVE" ? "ANNUAL_LEAVE" : "SICK_LEAVE";
-      const payrollHours = round2(rosterWorkMin / 60);
-      const pay = rate == null ? null : round2(payrollHours * rate);
-
-      return {
-        dayType,
-        source: "LEAVE",
-        payrollWorkMin: rosterWorkMin,
-        rate,
-        payrollHours,
-        pay,
-      };
-    }
-
-    // public holiday
-    if (isVictoriaPublicHolidayISO(shift.shift_start)) {
-      const payrollWorkMin = adjWorkMin ?? rawWorkMin ?? rosterWorkMin;
-      const source =
-        adjWorkMin !== null ? "ADJUSTED" : rawWorkMin !== null ? "RAW" : rosterWorkMin !== null ? "ROSTER" : "NONE";
-
-      const rate = shift.hourly_rate ?? null;
-      const payrollHours = payrollWorkMin !== null ? round2(payrollWorkMin / 60) : null;
-      const pay =
-        payrollHours !== null && rate !== null ? round2(payrollHours * Number(rate)) : null;
-
-      return {
-        dayType: "PUBLIC_HOLIDAY" as DayType,
-        source,
-        payrollWorkMin,
-        rate,
-        payrollHours,
-        pay,
-      };
-    }
-
-    // normal weekday/weekend
-    const payrollWorkMin = adjWorkMin ?? rawWorkMin ?? rosterWorkMin;
-    const source =
-      adjWorkMin !== null ? "ADJUSTED" : rawWorkMin !== null ? "RAW" : rosterWorkMin !== null ? "ROSTER" : "NONE";
-
-    const dayType = getDayTypeByISO(shift.shift_start);
-    const rate = shift.hourly_rate ?? null;
-    const payrollHours = payrollWorkMin !== null ? round2(payrollWorkMin / 60) : null;
-    const pay =
-      payrollHours !== null && rate !== null ? round2(payrollHours * Number(rate)) : null;
-
-    return {
-      dayType,
-      source,
-      payrollWorkMin,
-      rate,
-      payrollHours,
-      pay,
-    };
-  }
-
-  const filteredShifts = useMemo(() => {
-    if (selectedStaffId === "ALL") return shifts;
-    return shifts.filter(
-      (shift) => shift.staff_id === selectedStaffId || shift.covered_by_staff_id === selectedStaffId
-    );
-  }, [shifts, selectedStaffId]);
-
-  const pendingDevice = useMemo(() => {
-    if (!loadedRange) return [];
-    const claimed = new Set(shifts.flatMap(shift => {
-      const clock = findClockForShift(shift);
-      return clock ? [clock.id] : [];
-    }));
-    return unrosteredClocks(clocks, shifts, manualWork, claimed, loadedRange.from, loadedRange.to);
-    // The existing roster matcher depends on the loaded clocks.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clocks, shifts, manualWork, loadedRange]);
-  const deviceRows = useMemo(() => {
+  const report = useMemo(() => {
+    const lines: PayrollLine[] = [];
+    const issues: AttendanceIssue[] = [];
+    if (!loadedRange) return { lines, issues };
+    const { from, to } = loadedRange;
+    const applies = (id: string) => selectedStaffId === "ALL" || id === selectedStaffId;
+    const dateOf = (value: string) => melbourneDate(Date.parse(value));
+    const inRange = (date: string) => date >= from && date <= to;
+    const leaveFor = (staffId: string, start: number, end: number) => leaveRows.find(leave =>
+      leave.staff_id === staffId && getLeaveCategory(leave.reason) !== null &&
+      start < Date.parse(leave.end_at) && Date.parse(leave.start_at) < end);
     const ratesByStaff = new Map<string, StaffPayrollRate[]>();
     for (const rate of payRates) ratesByStaff.set(rate.staff_id, [...(ratesByStaff.get(rate.staff_id) ?? []), rate]);
-    return pendingDevice.filter(row => selectedStaffId === "ALL" || row.clock.staff_id === selectedStaffId).map(row => ({
-      ...row, rateInfo: devicePayrollRate(row.date, row.start, ratesByStaff.get(row.clock.staff_id) ?? []),
-    }));
-  }, [pendingDevice, selectedStaffId, payRates]);
-  const reviewedDeviceRows = useMemo(() => deviceRows.flatMap(row => {
-    const breaks = clockReviews[row.clock.id];
-    const estimate = !loadedRange?.manualAvailable || breaks === undefined ? null : confirmedClockEstimate(row, breaks, row.rateInfo.rate);
-    return estimate ? [{ staffId: row.clock.staff_id, dayType: row.rateInfo.day,
-      rate: estimate.rate, payrollHours: estimate.hours, pay: estimate.pay }] : [];
-  }), [deviceRows, loadedRange, clockReviews]);
-  const pendingClockHours = deviceRows.reduce((total, row) => total + (row.minutes > 0 && !row.blocked &&
-    clockReviews[row.clock.id] === undefined ? row.minutes / 60 : 0), 0);
+    const attendance = reconcilePayrollAttendance(shifts, clocks, from, to);
+    for (const row of attendance.devices) {
+      const staffId = row.clock.staff_id;
+      if (!applies(staffId)) continue;
+      const rateInfo = devicePayrollRate(row.date, row.start, ratesByStaff.get(staffId) ?? []);
+      const labels = [...row.issues];
+      const leaveConflict = !!leaveFor(staffId, row.start, row.end);
+      if (leaveConflict) labels.push("Clock overlaps recorded leave");
+      const payrollHours = round2((row.shift && !row.rateHeld ? Math.round(row.minutes) : row.minutes) / 60);
+      const savedRate = row.shift?.hourly_rate;
+      const hasShiftRate = savedRate != null && Number.isFinite(Number(savedRate)) && Number(savedRate) >= 0;
+      const rate = row.rateHeld || leaveConflict ? null : hasShiftRate ? Number(savedRate) : rateInfo.rate;
+      if (payrollHours > 0) {
+        if (rate === null) labels.push(row.rateHeld || leaveConflict ? "Pay needs review" : rateInfo.issue ?? "Pay rate needs review");
+        const dayType = hasShiftRate && row.shift && !row.rateHeld ? shiftDayType(row.shift) : rateInfo.day;
+        lines.push({ staffId, dayType, source: "CLOCK", payrollHours, rate,
+          // Follow the existing rounded-hours convention for rostered clocks.
+          pay: rate === null ? null : round2((hasShiftRate ? payrollHours : row.minutes / 60) * rate) });
+      }
+      if (labels.length) issues.push({
+        key: `clock-${row.clock.id}`, staffId, date: row.date, labels,
+        actual: row.clock.adjusted_clock_in_at || row.clock.adjusted_clock_out_at
+          ? `${showAttendanceTime(Date.parse(row.clock.clock_in_at ?? ""), Date.parse(row.clock.clock_out_at ?? ""))} / Adjusted ${showAttendanceTime(row.start, row.end)}`
+          : showAttendanceTime(row.start, row.end),
+        roster: row.rosterStart === undefined || row.rosterEnd === undefined
+          ? undefined : showAttendanceTime(row.rosterStart, row.rosterEnd),
+        detail: payrollHours > 0
+          ? `${payrollHours.toFixed(2)}h included${!row.shift ? " before any unpaid break" : ""}${rate === null ? " · Pay pending" : ""}`
+          : "Not added to totals pending review",
+      });
+    }
 
-  const rows = useMemo(() => {
-    const added = manualPay(manualWork.filter(row => selectedStaffId === "ALL" || selectedStaffId === row.staff_id), clocks);
-    const legacy = filteredShifts.flatMap((shift) => {
-      const clock = findClockForShift(shift);
-      const leave = findLeaveForShift(shift);
-      const payroll = getPayrollResult(shift, clock, leave);
-      if (added.some(record => confirmedRosterReplaces(record.row, shift) ||
-        (payroll.source === "ROSTER" && manualReplacesRoster(record.row, shift)))) return [];
-      return [{
-        staffId: shift.staff_id,
-        dayType: payroll.dayType,
-        rate: payroll.rate,
-        payrollHours: payroll.payrollHours,
-        pay: payroll.pay,
-      }];
-    });
-    return [...legacy, ...added.map(({ row, hours, rate, pay }) => {
-      const date = melbourneDate(Date.parse(row.actual_start_at));
-      const weekday = rosterWeekday(date);
-      const dayType: DayType = rosterRateColumn(date, "clock") === "holiday_rate" ? "PUBLIC_HOLIDAY" :
-        weekday === 6 ? "SATURDAY" : weekday === 0 ? "SUNDAY" : "WEEKDAY";
-      return { staffId: row.staff_id, dayType, rate, payrollHours: hours, pay };
-    })];
-  }, [filteredShifts, clocks, leaveRows, weekdayRateByStaff, manualWork, selectedStaffId]);
-  const visibleRows = useMemo(() => [...rows, ...reviewedDeviceRows], [rows, reviewedDeviceRows]);
-  const ratePending = visibleRows.some(row => (row.payrollHours ?? 0) > 0 && row.pay == null);
-  const hasKnownPay = visibleRows.some(row => (row.payrollHours ?? 0) > 0 && row.pay != null);
+    const approved = manualPay(manualWork, clocks);
+    const approvedById = new Map(approved.map(result => [result.row.id, result]));
+    for (const row of manualWork) {
+      const staffId = row.staff_id, date = dateOf(row.actual_start_at);
+      if (!applies(staffId) || !inRange(date)) continue;
+      const start = Date.parse(row.actual_start_at), end = Date.parse(row.actual_end_at);
+      const verified = approvedById.get(row.id);
+      const leaveConflict = !!leaveFor(staffId, start, end);
+      if (verified && !leaveConflict) {
+        const weekday = rosterWeekday(date);
+        const dayType: DayType = rosterRateColumn(date, "clock") === "holiday_rate" ? "PUBLIC_HOLIDAY" :
+          weekday === 6 ? "SATURDAY" : weekday === 0 ? "SUNDAY" : "WEEKDAY";
+        lines.push({ staffId, dayType, source: "MANUAL", payrollHours: verified.hours, rate: verified.rate, pay: verified.pay });
+        if (row.matched_shift_id != null) issues.push({
+          key: `manual-${row.id}`, staffId, date, labels: ["No device clock — attendance confirmed manually"],
+          actual: showAttendanceTime(start, end), detail: `${verified.hours.toFixed(2)}h included`,
+        });
+      } else {
+        issues.push({ key: `manual-${row.id}`, staffId, date,
+          labels: [hasClockConflict(row, clocks) ? "Manual record overlaps a device clock" :
+            leaveConflict ? "Manual record overlaps recorded leave" :
+            row.status === "NEEDS_REVIEW" ? "Manual attendance awaiting approval" : "Approved manual pay could not be verified"],
+          actual: showAttendanceTime(start, end), detail: "Not added to totals pending review",
+        });
+      }
+    }
+
+    const now = Date.now();
+    for (const shift of shifts) {
+      const staffId = shift.staff_id, date = dateOf(shift.shift_start);
+      if (!applies(staffId) || !inRange(date) || isNoHourStatus(normalizeShiftStatus(shift.shift_status))) continue;
+      const start = Date.parse(shift.shift_start), end = Date.parse(shift.shift_end);
+      const rosterMinutes = minutesBetween(shift.shift_start, shift.shift_end);
+      if (rosterMinutes == null || end > now || attendance.occupiedShiftIds.has(shift.id)) continue;
+      const leave = leaveFor(staffId, start, end);
+      // A manual record or a clock is evidence for this shift. Do not also add
+      // the roster duration, even when the evidence is still awaiting review.
+      if (!leave && manualWork.some(row => manualReplacesRoster(row, shift))) continue;
+      const rosterConflict = shifts.some(other => other.id !== shift.id && other.staff_id === staffId &&
+        !isNoHourStatus(normalizeShiftStatus(other.shift_status)) &&
+        start < Date.parse(other.shift_end) && Date.parse(other.shift_start) < end);
+      if (!leave && (rosterConflict || shift.covered_by_staff_id != null)) {
+        issues.push({ key: `shift-${shift.id}`, staffId, date, labels: ["Rostered — no clock", "Overlapping roster or cover needs review"],
+          roster: showAttendanceTime(start, end), detail: "Not added to totals pending review" });
+        continue;
+      }
+      const payrollHours = round2(Math.max(0, rosterMinutes - (shift.break_minutes ?? 0)) / 60);
+      const savedRate = shift.hourly_rate ?? null;
+      const rate = leave ? weekdayRateByStaff[staffId] ?? null : savedRate;
+      const dayType = leave ? getLeaveCategory(leave.reason) ?? "SICK_LEAVE" : shiftDayType(shift);
+      lines.push({ staffId, dayType, source: leave ? "LEAVE" : "ROSTER", payrollHours, rate,
+        pay: rate === null ? null : round2(payrollHours * Number(rate)) });
+      if (!leave) issues.push({
+        key: `shift-${shift.id}`, staffId, date, labels: [shift.parent_shift_id != null ? "Rostered cover — no clock" : "Rostered — no clock"],
+        roster: showAttendanceTime(start, end), detail: `${payrollHours.toFixed(2)}h roster estimate only · Attendance not verified`,
+      });
+    }
+    issues.sort((a, b) => a.date.localeCompare(b.date) || a.staffId.localeCompare(b.staffId) || a.key.localeCompare(b.key));
+    return { lines, issues };
+  }, [loadedRange, selectedStaffId, shifts, clocks, manualWork, payRates, leaveRows, weekdayRateByStaff]);
+  const visibleRows = report.lines;
+  const ratePending = visibleRows.some(row => row.payrollHours > 0 && row.pay == null);
+  const hasKnownPay = visibleRows.some(row => row.payrollHours > 0 && row.pay != null);
+  const estimatedRosterHours = visibleRows.reduce((sum, row) => sum + (row.source === "ROSTER" ? row.payrollHours : 0), 0);
+  const recordedWorkHours = visibleRows.reduce((sum, row) => sum + (row.source === "CLOCK" || row.source === "MANUAL" ? row.payrollHours : 0), 0);
 
   const overallSummary = useMemo(() => {
     let totalHours = 0;
@@ -689,6 +609,7 @@ export default function OwnerStaffSummaryPage() {
         staffName: string;
         groups: {
           dayType: DayType;
+          source: PayrollSource;
           rate: number | null;
           hours: number;
           pay: number | null;
@@ -713,6 +634,7 @@ export default function OwnerStaffSummaryPage() {
       const existing = map[staffId].groups.find(
         (g) =>
           g.dayType === r.dayType &&
+          g.source === r.source &&
           (g.rate === null || g.rate === undefined ? "NULL" : String(Number(g.rate))) === rateKey
       );
 
@@ -725,6 +647,7 @@ export default function OwnerStaffSummaryPage() {
       } else {
         map[staffId].groups.push({
           dayType: r.dayType,
+          source: r.source,
           rate: r.rate ?? null,
           hours: round2(h),
           pay: p == null ? null : round2(p),
@@ -977,47 +900,25 @@ export default function OwnerStaffSummaryPage() {
 
         {loadedRange && !loading && (fromDate !== loadedRange.from || toDate !== loadedRange.to) &&
           <p role="alert">Dates changed. Click Apply to load a new report before reviewing or using totals.</p>}
-        {loadedRange && loadedRange.from === fromDate && loadedRange.to === toDate && !loading &&
-          deviceRows.length > 0 && (
-          <section id="unrostered" aria-label="Unrostered device clocks" style={{ background: CARD_BG, border: `1px solid ${BORDER}`, borderRadius: 12, marginBottom: 16, padding: 16 }}>
-            <h2>Unrostered device clocks</h2>
-            <p>{pendingClockHours > 0 ? `${pendingClockHours.toFixed(2)}h recorded before breaks, awaiting review. ` : ""}
-              Use the recorded hours or deduct an unpaid break. The report uses the existing pay rate when available. Nothing is saved or paid.</p>
-            {!loadedRange.manualAvailable && <p role="alert">Manual records could not be verified. Reload before including unrostered work.</p>}
-            {deviceRows.map(row => {
-              const id = row.clock.id;
-              const applied = clockReviews[id];
-              const edited = breakEdits[id] ?? "";
-              const withBreak = /^\d+$/.test(edited) ? confirmedClockEstimate(row, Number(edited), row.rateInfo.rate) : null;
-              const withNoBreak = confirmedClockEstimate(row, 0, row.rateInfo.rate);
-              const estimate = applied === undefined ? null : confirmedClockEstimate(row, applied, row.rateInfo.rate);
-              const include = (minutes: number) => setClockReviews(current => ({ ...current, [id]: minutes }));
-              const remove = () => setClockReviews(({ [id]: _, ...rest }) => rest);
-              const time = row.minutes > 0 && row.minutes < 1 ? "Less than 1 minute" : `${(row.minutes / 60).toFixed(2)}h before breaks`;
-              return <div key={id} style={{ borderTop: `1px solid ${BORDER}`, padding: "12px 0" }}>
-                <strong>{staffLabel(row.clock.staff_id)} · {row.date}</strong>
-                <p>{Number.isFinite(row.start) ? melbourneTime(row.start) : "—"} – {Number.isFinite(row.end) ? melbourneTime(row.end) : "—"} Melbourne · {time}</p>
-                {row.blocked ? <p>{row.blocked} Not included.</p> : !withNoBreak ? <p>Check the short clock before including time.</p> : loadedRange.manualAvailable && (
-                  <>
-                    <p>{row.rateInfo.issue ?? `${dayTypeLabel(row.rateInfo.day)} rate: ${money(row.rateInfo.rate!)}/h · From employee pay settings`}</p>
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                      {estimate ? <>
-                        <strong>Included: {estimate.hours.toFixed(2)}h · {estimate.pay == null ? "pay pending rate review" : money(estimate.pay)}</strong>
-                        {actionButton("Undo", remove)}
-                      </> : <>
-                        {actionButton("Use clocked time (no break)", () => include(0))}
-                        <details>
-                          <summary style={{ color: WAK_BLUE, cursor: "pointer" }}>Deduct a break</summary>
-                          <label>Unpaid break minutes <input inputMode="numeric" size={4} value={edited}
-                            onChange={e => setBreakEdits(current => ({ ...current, [id]: e.target.value }))} /></label>
-                          {actionButton("Use adjusted hours", () => include(Number(edited)), { disabled: !withBreak })}
-                        </details>
-                      </>}
-                    </div>
-                  </>
-                )}
-              </div>;
-            })}
+        {currentReport && report.issues.length > 0 && (
+          <section id="unrostered" aria-label="Attendance exceptions" style={{ background: CARD_BG, border: `1px solid ${BORDER}`, borderRadius: 12, marginBottom: 16, padding: 16 }}>
+            <h2 style={{ margin: 0 }}>Attendance exceptions</h2>
+            <p style={{ color: MUTED }}>Completed clocks are included automatically. A roster without a clock is not proof of attendance.</p>
+            <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
+              {report.issues.map(row => (
+                <li key={row.key} style={{ borderTop: `1px solid ${BORDER}`, padding: "10px 0" }}>
+                  <strong>{staffLabel(row.staffId)} · {rosterDateLabel(row.date)}</strong>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5, margin: "5px 0" }}>
+                    {row.labels.map(label => <span key={label} style={{ background: "#FFF4E5", color: "#78350F", borderRadius: 6,
+                      padding: "3px 6px", fontSize: 13 }}>{label}</span>)}
+                  </div>
+                  <div style={{ color: MUTED, fontSize: 13 }}>
+                    {[row.actual ? `Clock: ${row.actual}` : "", row.roster ? `Roster: ${row.roster}` : "", row.detail].filter(Boolean).join(" · ")}
+                  </div>
+                </li>
+              ))}
+            </ul>
+            <a style={{ color: WAK_BLUE, display: "inline-block", marginTop: 7 }} href={`/manager/clock-adjustment?date=${fromDate}`}>Review in Clock Adjustment</a>
           </section>
         )}
 
@@ -1035,7 +936,9 @@ export default function OwnerStaffSummaryPage() {
           <div style={{ marginBottom: 14 }}>
             <h2 style={{ margin: 0, fontSize: 22, color: TEXT }}>Overall Summary</h2>
             <div style={{ marginTop: 6, fontSize: 13, color: MUTED }}>
-              Payroll priority: <b>Status</b> → <b>Leave</b> → <b>Public Holiday</b> → <b>Adjusted</b> → <b>Raw clock</b> → <b>Roster</b>.
+              {round2(recordedWorkHours).toFixed(2)}h recorded work{estimatedRosterHours > 0
+                ? ` · ${round2(estimatedRosterHours).toFixed(2)}h from unverified roster estimates` : ""}.
+              This report does not change attendance or pay records.
             </div>
           </div>
 
@@ -1078,8 +981,7 @@ export default function OwnerStaffSummaryPage() {
               }}
             >
               <div style={{ fontSize: 12, color: MUTED }}>{ratePending
-                ? hasKnownPay ? "Known pay · some rates pending" : "Estimated pay"
-                : reviewedDeviceRows.length ? "Estimated pay" : "Total pay"}</div>
+                ? hasKnownPay ? "Known pay · some amounts pending" : "Estimated pay" : "Estimated pay"}</div>
               <div style={{ fontWeight: 800, fontSize: 18, color: WAK_RED }}>
                 {ratePending && !hasKnownPay ? "Rate pending" : money(overallSummary.totalPay)}
               </div>
@@ -1246,6 +1148,7 @@ export default function OwnerStaffSummaryPage() {
                               }}
                             >
                               {dayTypeLabel(group.dayType)}
+                              {group.source === "ROSTER" ? " · Roster estimate" : group.source === "MANUAL" ? " · Manual" : ""}
                             </td>
                             <td
                               style={{

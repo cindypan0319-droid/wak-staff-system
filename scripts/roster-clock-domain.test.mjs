@@ -17,38 +17,80 @@ const { availabilityTimes, unavailableLabel, workRangesOverlap, isLegacyLeave } 
 const { staffingForDate } = await import("../lib/rosterStaffing.ts");
 const { manualPay, manualReplacesRoster, confirmedRosterReplaces } = await import("../lib/manualWork.ts");
 const { rosterAttendanceIssue, sameRosterAttendance, ROSTER_ATTENDANCE_NOTE } = await import("../lib/rosterAttendance.ts");
-const { unrosteredClocks, confirmedClockEstimate } = await import("../lib/deviceClockReview.ts");
+const { reconcilePayrollAttendance } = await import("../lib/payrollAttendance.ts");
 const { devicePayrollRate } = await import("../lib/payrollDeviceRate.ts");
 
-test("three unrostered device clocks survive review without invented roster work, including Friday versus Saturday", () => {
+test("three unrostered device clocks count automatically, including Friday versus Saturday in Melbourne", () => {
   const clocks = [
     { id: 1, staff_id: "a", clock_in_at: "2026-11-27T06:01:00Z", clock_out_at: "2026-11-27T10:03:00Z", shift_id: null },
     { id: 2, staff_id: "b", clock_in_at: "2026-11-27T23:44:00Z", clock_out_at: "2026-11-28T06:01:00Z", shift_id: null },
     { id: 3, staff_id: "c", clock_in_at: "2026-11-28T06:00:00Z", clock_out_at: "2026-11-28T10:00:00Z", shift_id: null },
   ];
-  const get = (from, to) => unrosteredClocks(clocks, [], [], new Set(), from, to);
+  const get = (from, to) => reconcilePayrollAttendance([], clocks, from, to, Date.parse("2026-12-05")).devices;
   const friday = get("2026-11-27", "2026-11-27");
   const saturday = get("2026-11-28", "2026-11-28");
   assert.deepEqual(friday.map(x => x.minutes), [242]);
   assert.deepEqual(saturday.map(x => x.minutes), [377, 240]);
-  assert.equal(confirmedClockEstimate(friday[0], -1, 30), null);
-  assert.deepEqual(confirmedClockEstimate(friday[0], 0, null), { hours: 4.03, rate: null, pay: null });
-  assert.deepEqual(confirmedClockEstimate(friday[0], 0, 30), { hours: 4.03, rate: 30, pay: 121 });
-  assert.equal(confirmedClockEstimate({ minutes: 2.2 / 60, blocked: null }, 0, 30), null);
+  assert.ok([...friday, ...saturday].every(row => row.issues.includes("No matching roster") && !row.rateHeld));
 });
 
-test("device clock estimates block overlaps, linked/consumed clocks and open records", () => {
-  const base = { id: 1, staff_id: "a", clock_in_at: "2026-11-27T06:00:00Z", clock_out_at: "2026-11-27T10:00:00Z", shift_id: null };
-  const scan = (clocks, shifts = [], manual = [], claimed = new Set()) =>
-    unrosteredClocks(clocks, shifts, manual, claimed, "2026-11-27", "2026-11-27");
-  assert.deepEqual(scan([base], [], [], new Set([base.id])), []);
-  assert.match(scan([{ ...base, shift_id: 9 }])[0].blocked, /roster/);
-  assert.equal(scan([base], [{ ...base, shift_start: base.clock_out_at, shift_end: "2026-11-27T11:00:00Z" }])[0].blocked, null);
-  assert.match(scan([base], [{ ...base, shift_start: base.clock_in_at, shift_end: base.clock_out_at }])[0].blocked, /roster/);
-  assert.match(scan([base], [], [{ ...base, actual_start_at: base.clock_in_at, actual_end_at: base.clock_out_at }])[0].blocked, /manual/);
-  assert.match(scan([base, { ...base, id: 2 }])[0].blocked, /overlap/);
-  assert.match(scan([{ ...base, clock_out_at: null }])[0].blocked, /Clock-out/);
-  assert.equal(confirmedClockEstimate(scan([base, { ...base, id: 2 }])[0], 0, 30), null);
+const clockFixture = { id: 1, staff_id: "a", clock_in_at: "2026-11-27T06:00:00Z", clock_out_at: "2026-11-27T10:00:00Z", shift_id: null };
+const shiftFixture = { id: 9, staff_id: "a", shift_start: "2026-11-27T06:00:00Z", shift_end: "2026-11-27T10:00:00Z", break_minutes: 15 };
+const checkClocks = (clocks, shifts = []) => reconcilePayrollAttendance(shifts, clocks, "2026-11-27", "2026-11-27", Date.parse("2026-12-05"));
+
+test("clock-to-roster flags only differences beyond 15 minutes on each side and uses adjusted hours", () => {
+  const atBoundary = { ...clockFixture, clock_in_at: "2026-11-27T05:45:00Z", clock_out_at: "2026-11-27T09:45:00Z" };
+  assert.deepEqual(checkClocks([atBoundary], [shiftFixture]).devices[0].issues, []);
+  const corrected = { ...atBoundary, clock_in_at: "2026-11-27T05:44:59Z", clock_out_at: "2026-11-27T10:16:00Z",
+    adjusted_clock_in_at: clockFixture.clock_in_at };
+  const row = checkClocks([corrected], [shiftFixture]).devices[0];
+  assert.deepEqual(row.issues, ["Clock-in 15 min 1s early", "Clock-out 16 min late"]);
+  assert.equal(row.minutes, 241);
+  assert.equal(row.rateHeld, false);
+});
+
+test("overlapping roster never duplicates a single clock and unrelated nearby shifts are not matched", () => {
+  const adjacent = { ...shiftFixture, id: 10, shift_start: shiftFixture.shift_end, shift_end: "2026-11-27T11:00:00Z" };
+  const separate = checkClocks([clockFixture], [adjacent]);
+  assert.deepEqual(separate.devices[0].issues, ["No matching roster"]);
+  assert.equal(separate.occupiedShiftIds.size, 0);
+  const span = { ...clockFixture, clock_out_at: adjacent.shift_end };
+  const matches = checkClocks([span], [shiftFixture, adjacent]);
+  assert.deepEqual([...matches.occupiedShiftIds], [9, 10]);
+  assert.equal(matches.devices.length, 1);
+  assert.equal(matches.devices[0].minutes, 300);
+  assert.equal(matches.devices[0].rateHeld, true);
+  assert.ok(matches.devices[0].issues.includes("Clock overlaps more than one roster block"));
+  const otherEmployee = checkClocks([{ ...clockFixture, shift_id: 9 }], [{ ...shiftFixture, staff_id: "b" }]);
+  assert.ok(otherEmployee.devices[0].issues.includes("Roster link does not match this clock"));
+  assert.equal(otherEmployee.devices[0].rateHeld, true);
+});
+
+test("duplicate clocks count once, conflicting clocks are flagged, and open or accidental short clocks do not add hours", () => {
+  const copy = { ...clockFixture, id: 2 };
+  const duplicate = checkClocks([clockFixture, copy], [shiftFixture]);
+  assert.deepEqual(duplicate.devices.map(row => row.minutes), [225, 0]);
+  assert.ok(duplicate.devices.every(row => row.issues.includes("Duplicate clock — time counted once")));
+  const overlap = { ...copy, clock_in_at: "2026-11-27T07:00:00Z" };
+  assert.deepEqual(checkClocks([clockFixture, overlap]).devices.map(row => row.minutes), [0, 0]);
+  const open = checkClocks([{ ...clockFixture, clock_out_at: null }], [shiftFixture]);
+  assert.equal(open.devices[0].minutes, 0);
+  assert.ok(open.devices[0].issues.includes("Missing clock-out"));
+  assert.equal(open.occupiedShiftIds.has(9), true);
+  const short = checkClocks([{ ...clockFixture, clock_out_at: "2026-11-27T06:00:02.2Z" }]).devices[0];
+  assert.equal(short.minutes, 0);
+  assert.ok(short.issues.includes("Clock lasted less than one minute"));
+});
+
+test("split attendance counts distinct clocked time without subtracting the roster break twice", () => {
+  const split = [
+    { ...clockFixture, clock_out_at: "2026-11-27T08:00:00Z" },
+    { ...clockFixture, id: 2, clock_in_at: "2026-11-27T08:30:00Z" },
+  ];
+  const result = checkClocks(split, [shiftFixture]);
+  assert.equal(result.occupiedShiftIds.size, 1);
+  assert.deepEqual(result.devices.map(row => row.minutes), [120, 90]);
+  assert.ok(result.devices.every(row => row.rateHeld && row.issues.includes("Multiple clocks for this roster shift")));
 });
 
 test("unrostered estimates use existing dated payroll settings, never today's rate for an earlier clock", () => {
