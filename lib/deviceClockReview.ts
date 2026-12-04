@@ -37,13 +37,13 @@ export function unrosteredClocks<T extends Clock>(
 }
 
 export function confirmedClockEstimate(
-  row: { minutes: number; blocked: string | null }, breakInput: string, rateInput: string,
+  row: { minutes: number; blocked: string | null }, breakMinutes: number, rate: number | null,
 ) {
-  if (row.blocked || !/^\d+$/.test(breakInput) || !/^\d+(?:\.\d{1,2})?$/.test(rateInput)) return null;
-  const breakMinutes = Number(breakInput), rate = Number(rateInput);
-  if (breakMinutes >= row.minutes || !Number.isFinite(rate) || rate <= 0 || rate >= 100000) return null;
+  if (row.blocked || !Number.isInteger(breakMinutes) || breakMinutes < 0 ||
+    breakMinutes >= row.minutes || !Number.isFinite(row.minutes)) return null;
   const payableMinutes = row.minutes - breakMinutes;
+  const hours = Math.round(payableMinutes * 100 / 60) / 100;
+  if (!hours) return null;
   // Compute the estimate from the unrounded elapsed minutes, then round currency once.
-  return { hours: Math.round(payableMinutes * 100 / 60) / 100, rate,
-    pay: Math.round(payableMinutes * rate * 100 / 60) / 100 };
+  return { hours, rate, pay: rate === null ? null : Math.round(payableMinutes * rate * 100 / 60) / 100 };
 }

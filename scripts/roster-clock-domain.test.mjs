@@ -18,6 +18,7 @@ const { staffingForDate } = await import("../lib/rosterStaffing.ts");
 const { manualPay, manualReplacesRoster, confirmedRosterReplaces } = await import("../lib/manualWork.ts");
 const { rosterAttendanceIssue, sameRosterAttendance, ROSTER_ATTENDANCE_NOTE } = await import("../lib/rosterAttendance.ts");
 const { unrosteredClocks, confirmedClockEstimate } = await import("../lib/deviceClockReview.ts");
+const { devicePayrollRate } = await import("../lib/payrollDeviceRate.ts");
 
 test("three unrostered device clocks survive review without invented roster work, including Friday versus Saturday", () => {
   const clocks = [
@@ -30,9 +31,10 @@ test("three unrostered device clocks survive review without invented roster work
   const saturday = get("2026-11-28", "2026-11-28");
   assert.deepEqual(friday.map(x => x.minutes), [242]);
   assert.deepEqual(saturday.map(x => x.minutes), [377, 240]);
-  assert.equal(confirmedClockEstimate(friday[0], "", "30"), null);
-  assert.equal(confirmedClockEstimate(friday[0], "0", ""), null);
-  assert.deepEqual(confirmedClockEstimate(friday[0], "0", "30"), { hours: 4.03, rate: 30, pay: 121 });
+  assert.equal(confirmedClockEstimate(friday[0], -1, 30), null);
+  assert.deepEqual(confirmedClockEstimate(friday[0], 0, null), { hours: 4.03, rate: null, pay: null });
+  assert.deepEqual(confirmedClockEstimate(friday[0], 0, 30), { hours: 4.03, rate: 30, pay: 121 });
+  assert.equal(confirmedClockEstimate({ minutes: 2.2 / 60, blocked: null }, 0, 30), null);
 });
 
 test("device clock estimates block overlaps, linked/consumed clocks and open records", () => {
@@ -46,7 +48,25 @@ test("device clock estimates block overlaps, linked/consumed clocks and open rec
   assert.match(scan([base], [], [{ ...base, actual_start_at: base.clock_in_at, actual_end_at: base.clock_out_at }])[0].blocked, /manual/);
   assert.match(scan([base, { ...base, id: 2 }])[0].blocked, /overlap/);
   assert.match(scan([{ ...base, clock_out_at: null }])[0].blocked, /Clock-out/);
-  assert.equal(confirmedClockEstimate(scan([base, { ...base, id: 2 }])[0], "0", "30"), null);
+  assert.equal(confirmedClockEstimate(scan([base, { ...base, id: 2 }])[0], 0, 30), null);
+});
+
+test("unrostered estimates use existing dated payroll settings, never today's rate for an earlier clock", () => {
+  const rate = { staff_id: "a", updated_at: "2026-01-01T00:00:00Z",
+    weekday_rate: 25, saturday_rate: 30, sunday_rate: 35, holiday_rate: 45 };
+  const on = (date, rates = [rate]) => devicePayrollRate(date, Date.parse(date + "T06:00:00Z"), rates);
+  assert.equal(on("2026-11-27").rate, 25);
+  assert.equal(on("2026-11-28").rate, 30);
+  assert.equal(on("2026-11-29").rate, 35);
+  assert.equal(on("2026-09-25").rate, 45);
+  assert.equal(on("2026-12-28").rate, 45);
+  assert.equal(on("2025-01-26", [{ ...rate, updated_at: "2025-01-01T00:00:00Z" }]).day, "SUNDAY");
+  assert.equal(on("2026-11-28", [{ ...rate, updated_at: "2026-12-01T00:00:00Z" }]).rate, null);
+  assert.equal(on("2026-11-28", [{ ...rate, updated_at: null }]).rate, null);
+  assert.equal(on("2026-11-28", [{ ...rate, saturday_rate: 0 }]).rate, null);
+  assert.equal(on("2026-11-28", []).rate, null);
+  assert.equal(on("2026-11-28", [rate, { ...rate, saturday_rate: 35 }]).rate, null);
+  assert.equal(on("2027-09-24").day, "RATE_REVIEW");
 });
 
 test("quick confirmation uses only a completed simple roster and snapshots breaks and pay rate", () => {

@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
-import { rosterShiftTimes } from "../lib/rosterCalendar.ts";
+import { clockDates, melbourneDate, rosterDateLabel, rosterShiftTimes } from "../lib/rosterCalendar.ts";
 
 const app = "http://127.0.0.1:4272", backend = "http://127.0.0.1:4273";
 const date = "2026-11-20", store = "MOOROOLBARK";
@@ -21,6 +21,7 @@ const actors = ["OWNER", "MANAGER", "STAFF"].map((role, n) => {
 });
 const [alex, sam, jamie] = actors;
 const rate = { weekday_rate: 24, saturday_rate: 28, sunday_rate: 30, holiday_rate: 40 };
+let ratesUpdatedAt = "2026-01-02T01:30:00Z";
 function shift(id, staff, day, start, end, data = {}) {
   const times = rosterShiftTimes(day, start, end);
   return { store_id: store, id, staff_id: staff.id, shift_start: times.startISO, shift_end: times.endISO,
@@ -128,7 +129,7 @@ const fixture = createServer(async (req, res) => {
     return reply(200, req.headers.accept?.includes("vnd.pgrst.object") ? selected[0] : selected);
   }
   let list = table === "profiles" ? actors
-    : table === "staff_pay_rates" ? actors.map(actor => ({ staff_id: actor.id, store_id: store, ...rate }))
+    : table === "staff_pay_rates" ? actors.map(actor => ({ staff_id: actor.id, store_id: store, ...rate, updated_at: ratesUpdatedAt }))
     : table === "shifts" ? shifts : table === "time_clock" ? clocks
     : table === "staff_unavailability" ? unavailable : table === "work_periods" ? history
     : table === "roster_staffing_changes" ? staffingRows : table === "wak_manual_work_records" ? manualRows
@@ -324,14 +325,40 @@ try {
   await review.getByText(/Sam \(demo\)/).waitFor();
   assert.equal(await review.getByText(/Jamie/).count(), 0);
   const beforeReview = JSON.stringify([shifts, clocks, manualRows, writes]);
-  assert.equal(await button(review, "Include in report").isDisabled(), true);
-  await review.getByLabel("Unpaid break minutes").fill("0");
-  await review.getByLabel("Hourly rate (AUD)").fill("24");
-  await button(review, "Include in report").click();
+  await review.getByText("Weekday rate: $24.00/h · From employee pay settings").waitFor();
+  assert.equal(await review.getByLabel("Hourly rate (AUD)").count(), 0);
+  assert.equal(await review.getByLabel("Unpaid break minutes").isVisible(), false);
+  await button(review, "Use clocked time (no break)").click();
   await review.getByText("Included: 4.00h · $96.00").waitFor();
   await staffPayroll.getByText("$192.00", { exact: true }).waitFor();
-  await button(review, "Remove from report").click();
+  await button(review, "Undo").click();
   await staffPayroll.getByText("$96.00", { exact: true }).first().waitFor();
+  await review.getByText("Deduct a break", { exact: true }).click();
+  await review.getByLabel("Unpaid break minutes").fill("15");
+  await button(review, "Use adjusted hours").click();
+  await review.getByText("Included: 3.75h · $90.00").waitFor();
+  ratesUpdatedAt = "2026-12-03T01:00:00Z";
+  await staffPayroll.reload();
+  await review.getByText("Historical rate could not be verified.", { exact: true }).waitFor();
+  await button(review, "Use clocked time (no break)").click();
+  await review.getByText("Included: 4.00h · pay pending rate review", { exact: true }).waitFor();
+  await staffPayroll.getByText("Known pay · some rates pending", { exact: true }).waitFor();
+  await staffPayroll.getByLabel("Staff", { exact: true }).selectOption(sam.id);
+  await button(staffPayroll, "Previous Payroll Week").click();
+  await staffPayroll.getByText(`${rosterDateLabel("2026-11-12")} – ${rosterDateLabel("2026-11-18")} · Melbourne`, { exact: true }).waitFor();
+  await button(staffPayroll, "Next Payroll Week").click();
+  await staffPayroll.getByText(`${rosterDateLabel("2026-11-19")} – ${rosterDateLabel("2026-11-25")} · Melbourne`, { exact: true }).waitFor();
+  await review.getByText(/Sam \(demo\)/).waitFor();
+  assert.equal(await staffPayroll.getByLabel("Staff", { exact: true }).inputValue(), sam.id);
+  const current = clockDates(melbourneDate(), "week");
+  await button(staffPayroll, "This Payroll Week").click();
+  await staffPayroll.getByText(`${rosterDateLabel(current.start)} – ${rosterDateLabel(current.end)} · Melbourne`, { exact: true }).waitFor();
+  await staffPayroll.getByText("Custom dates", { exact: true }).click();
+  await staffPayroll.getByLabel("From", { exact: true }).fill("2026-11-25");
+  await staffPayroll.getByLabel("To (inclusive)", { exact: true }).fill("2026-11-25");
+  await button(staffPayroll, "Apply").click();
+  await review.getByText(/Sam \(demo\)/).waitFor();
+  ratesUpdatedAt = "2026-01-02T01:30:00Z";
   assert.equal(JSON.stringify([shifts, clocks, manualRows, writes]), beforeReview);
 
   async function api(actor, url, values, method = "POST") {
