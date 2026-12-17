@@ -646,8 +646,67 @@ try {
   await persistedAvailability.getByRole("table").getByText("Unavailability conflict", { exact: true }).waitFor();
   const deniedAvailability = await api(jamie, "roster-availability", { kind: "oneoff", mode: "all", staffId: sam.id, date: otherWeek, note: "" });
   assert.equal(deniedAvailability.status, 403);
+
+  const rangeFrom = "2026-12-20", rangeMid = "2026-12-30", rangeThrough = "2027-01-09", outside = "2027-01-10";
+  shifts.push(shift(280, alex, rangeFrom, "17:00", "21:00"), shift(281, alex, rangeMid, "17:00", "21:00"),
+    shift(282, alex, rangeThrough, "17:00", "21:00"), shift(283, alex, outside, "17:00", "21:00"),
+    shift(284, sam, rangeMid, "17:00", "21:00"));
+  const initialRanges = unavailable.length;
+  const beforeRange = JSON.stringify([shifts, clocks, manualRows]);
+  const rangePage = await pageFor(alex, 390, "/manager/roster-week?date=" + rangeFrom);
+  await button(rangePage, "Add Unavailability").click();
+  const rangeDrawer = rangePage.getByRole("dialog", { name: "Manage Roster" });
+  await rangeDrawer.getByLabel("Availability Employee").selectOption(alex.id);
+  await rangeDrawer.getByRole("radio", { name: "Date Range" }).check();
+  await rangeDrawer.getByLabel("End date", { exact: true }).fill(rangeThrough);
+  assert.equal(await rangeDrawer.getByLabel("Start date", { exact: true }).inputValue(), rangeFrom);
+  await rangeDrawer.getByText("Roster conflicts in this date range", { exact: true }).waitFor();
+  for (const d of [rangeFrom, rangeMid, rangeThrough]) {
+    await rangeDrawer.getByText(rosterDateLabel(d) + " · 17:00–21:00", { exact: true }).waitFor();
+  }
+  assert.equal(await rangeDrawer.getByText(rosterDateLabel(outside) + " · 17:00–21:00", { exact: true }).count(), 0);
+  assert.equal(unavailable.length, initialRanges);
+  await shot(rangePage, "13-mobile-unavailability-date-range");
+
+  // A newly assigned shift requires updated acknowledgment, not silent save.
+  shifts.push(shift(285, alex, rangeMid, "10:30", "17:00"));
+  await button(rangeDrawer, "Save Despite Conflict").click();
+  await rangeDrawer.getByText(rosterDateLabel(rangeMid) + " · 10:30–17:00", { exact: true }).waitFor();
+  assert.equal(unavailable.length, initialRanges);
+  await button(rangeDrawer, "Save Despite Conflict").click();
+  await rangePage.getByText("Unavailability saved. 4 existing shifts overlap this time; none were changed.", { exact: true }).waitFor();
+  assert.equal(unavailable.length, initialRanges + 1);
+  const rangeRecord = unavailable.at(-1);
+  assert.equal(rangeRecord.staff_id, alex.id);
+  assert.equal(rangeRecord.start_at, "2026-12-19T13:00:00.000Z");
+  assert.equal(rangeRecord.end_at, "2027-01-09T13:00:00.000Z");
+  assert.equal(rangeRecord.reason, null);
+  assert.equal(JSON.stringify([shifts.filter(row => row.id !== 285), clocks, manualRows]), beforeRange);
+
+  const reopenRange = await pageFor(alex, 390, "/manager/roster-week?date=" + rangeMid);
+  await reopenRange.getByText("Alex (demo) · Unavailable 20 Dec 2026 – 9 Jan 2027", { exact: true }).waitFor();
+  await reopenRange.getByText("Unavailability conflict", { exact: true }).filter({ visible: true }).first().waitFor();
+  await button(reopenRange, "Edit Unavailability").click();
+  const editRange = reopenRange.getByRole("dialog", { name: "Manage Roster" });
+  assert.equal(await editRange.getByLabel("Start date", { exact: true }).inputValue(), rangeFrom);
+  assert.equal(await editRange.getByLabel("End date", { exact: true }).inputValue(), rangeThrough);
+  await editRange.getByLabel("End date", { exact: true }).fill("2027-01-08");
+  await editRange.getByText("Roster conflicts in this date range", { exact: true }).waitFor();
+  assert.equal(await editRange.getByText(rosterDateLabel(rangeThrough) + " · 17:00–21:00", { exact: true }).count(), 0);
+  await button(editRange, "Save Despite Conflict").click();
+  await reopenRange.getByText("Alex (demo) · Unavailable 20 Dec 2026 – 8 Jan 2027", { exact: true }).waitFor();
+  assert.equal(unavailable.length, initialRanges + 1);
+  assert.equal(unavailable.at(-1).id, rangeRecord.id);
+  const afterRange = await pageFor(alex, 390, "/manager/roster-week?date=" + outside);
+  await afterRange.getByRole("region", { name: "Daily Roster" }).getByText("17:00–21:00", { exact: true }).waitFor();
+  assert.equal(await afterRange.getByText("Unavailability conflict", { exact: true }).filter({ visible: true }).count(), 0);
+  const invalidRange = await api(alex, "roster-availability", {
+    kind: "oneoff", mode: "range", staffId: alex.id, date: rangeThrough, endDate: rangeFrom, note: "",
+  });
+  assert.equal(invalidRange.status, 400);
+  assert.equal(unavailable.length, initialRanges + 1);
   assert.deepEqual(errors, []);
-  console.log("Browser checks: roster, mobile, payroll review, batch attendance, shift-status safeguards, clock and manual cover, refresh, and no duplicate attendance.");
+  console.log("Browser checks: roster, date-range unavailability, conflict review, mobile, payroll review, batch attendance, shift-status safeguards, clock and manual cover, refresh, and no duplicate attendance.");
 } finally {
   await browser?.close();
   server.kill();

@@ -13,13 +13,29 @@ registerHooks({
   },
 });
 const { clockDates, effectiveRosterIntervals, rosterBounds, rosterShiftTimes } = await import("../lib/rosterCalendar.ts");
-const { availabilityConflicts, availabilityTimes, unavailableLabel, workRangesOverlap, isLegacyLeave } = await import("../lib/rosterAvailability.ts");
+const { availabilityConflicts, availabilityRange, availabilityTimes, storedAllDayDates, unavailableLabel,
+  workRangesOverlap, isLegacyLeave } = await import("../lib/rosterAvailability.ts");
 const { staffingForDate } = await import("../lib/rosterStaffing.ts");
 const { manualPay, manualReplacesRoster, confirmedRosterReplaces } = await import("../lib/manualWork.ts");
 const { rosterAttendanceIssue, sameRosterAttendance, ROSTER_ATTENDANCE_NOTE } = await import("../lib/rosterAttendance.ts");
 const { reconcilePayrollAttendance } = await import("../lib/payrollAttendance.ts");
 const { actualCoverWindow, clockReviewAlerts } = await import("../lib/clockAttendanceReview.ts");
 const { devicePayrollRate } = await import("../lib/payrollDeviceRate.ts");
+
+test("three weeks of unavailability includes both days and uses Melbourne midnights across daylight saving", () => {
+  const dates = { date: "2026-09-27", endDate: "2026-10-17" };
+  const range = availabilityRange(dates.date, dates.endDate);
+  assert.deepEqual(range, { startISO: "2026-09-26T14:00:00.000Z", endISO: "2026-10-17T13:00:00.000Z" });
+  assert.deepEqual(storedAllDayDates(range.startISO, range.endISO), dates);
+  assert.match(unavailableLabel(range.startISO, range.endISO), /^Unavailable 27 Sept? 2026 – 17 Oct 2026$/);
+  assert.equal(workRangesOverlap(range.startISO, range.endISO, range.endISO, "2026-10-17T14:00Z"), false);
+  assert.equal(availabilityRange("2026-10-17", "2026-10-16"), null);
+  assert.equal(availabilityRange("2026-10-17", "2027-10-18"), null);
+  assert.equal(availabilityRange("2026-10-17", "2026-02-30"), null);
+  assert.deepEqual(availabilityRange("2026-10-17", "2026-10-17"), rosterBounds("2026-10-17", "2026-10-17"));
+  const overnight = rosterShiftTimes("2026-10-17", "17:00", "02:00");
+  assert.equal(storedAllDayDates(overnight.startISO, overnight.endISO), null);
+});
 
 test("unavailability conflicts report only actual roster segments, including overnight and partial cover", () => {
   const date = "2026-11-20";
