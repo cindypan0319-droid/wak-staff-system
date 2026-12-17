@@ -59,6 +59,9 @@
 .attendance h1, .attendance header p { margin: 0; }
 .workCard { display: grid; gap: 5px; border: 1px solid #e0e8f0; padding: 12px; border-radius: 11px; overflow-wrap: anywhere; }
 .workCard button { justify-self: start; }
+.availabilityAlert { margin: 8px 0; padding: 10px; border: 1px solid #f3cc8b; border-radius: 8px; background: #fffbeb; color: #754710; }
+.availabilityAlert ul { margin: 6px 0; padding-inline-start: 20px; }
+.availabilityFlag { display: block; margin-top: 4px; color: #754710; font-weight: 700; }
 .clockHeading { margin: 0 0 10px; }
 .clockHeading h1 { font-size: clamp(1.45rem, 5vw, 2rem); }
 .clockHeading a, .clockWarning a { color: #1e5a9e; }

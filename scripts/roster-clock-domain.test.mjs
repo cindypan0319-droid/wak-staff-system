@@ -12,14 +12,36 @@ registerHooks({
     return next(specifier, context);
   },
 });
-const { clockDates, rosterBounds, rosterShiftTimes } = await import("../lib/rosterCalendar.ts");
-const { availabilityTimes, unavailableLabel, workRangesOverlap, isLegacyLeave } = await import("../lib/rosterAvailability.ts");
+const { clockDates, effectiveRosterIntervals, rosterBounds, rosterShiftTimes } = await import("../lib/rosterCalendar.ts");
+const { availabilityConflicts, availabilityTimes, unavailableLabel, workRangesOverlap, isLegacyLeave } = await import("../lib/rosterAvailability.ts");
 const { staffingForDate } = await import("../lib/rosterStaffing.ts");
 const { manualPay, manualReplacesRoster, confirmedRosterReplaces } = await import("../lib/manualWork.ts");
 const { rosterAttendanceIssue, sameRosterAttendance, ROSTER_ATTENDANCE_NOTE } = await import("../lib/rosterAttendance.ts");
 const { reconcilePayrollAttendance } = await import("../lib/payrollAttendance.ts");
 const { actualCoverWindow, clockReviewAlerts } = await import("../lib/clockAttendanceReview.ts");
 const { devicePayrollRate } = await import("../lib/payrollDeviceRate.ts");
+
+test("unavailability conflicts report only actual roster segments, including overnight and partial cover", () => {
+  const date = "2026-11-20";
+  const rows = [
+    { id: 1, staff_id: "original", shift_status: "COVERED", shift_start: "2026-11-20T06:00Z", shift_end: "2026-11-20T14:00Z" },
+    { id: 2, staff_id: "cover", parent_shift_id: 1, shift_start: "2026-11-20T07:00Z", shift_end: "2026-11-20T09:00Z" },
+    { id: 3, staff_id: "cover", shift_status: "CANCELLED", shift_start: "2026-11-20T09:00Z", shift_end: "2026-11-20T11:00Z" },
+  ];
+  const intervals = effectiveRosterIntervals(rows);
+  const match = (staff, start, end) => {
+    const bounds = availabilityTimes(date, "specific", start, end);
+    return availabilityConflicts(intervals, staff, bounds.startISO, bounds.endISO);
+  };
+  assert.deepEqual(match("original", "18:00", "20:00"), []);
+  assert.deepEqual(match("cover", "20:00", "22:00"), []);
+  assert.deepEqual(match("cover", "16:00", "21:00"), [{
+    shiftId: 2, start: Date.parse("2026-11-20T07:00Z"), end: Date.parse("2026-11-20T09:00Z"),
+  }]);
+  assert.deepEqual(match("original", "23:30", "02:00"), [{
+    shiftId: 1, start: Date.parse("2026-11-20T12:30Z"), end: Date.parse("2026-11-20T14:00Z"),
+  }]);
+});
 
 test("three unrostered device clocks count automatically, including Friday versus Saturday in Melbourne", () => {
   const clocks = [

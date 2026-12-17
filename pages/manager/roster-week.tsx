@@ -5,7 +5,8 @@ import Head from "next/head";
 import { CoverageSummary, CreateRosterShift, RosterDateNav, ShiftPresets } from "../../components/RosterControls";
 import RosterStaffingEditor, { staffingRequest } from "../../components/RosterStaffingEditor";
 import { staffingForDate, type StaffingChange } from "../../lib/rosterStaffing";
-import { availabilityTimes, isAllDayWindow, isLegacyLeave, unavailableLabel } from "../../lib/rosterAvailability";
+import { availabilityConflicts, availabilityConflictKeys, availabilityTimes, isAllDayWindow, isLegacyLeave,
+  unavailableLabel, type AvailabilityConflict } from "../../lib/rosterAvailability";
 import { saveRosterShift } from "../../lib/saveRosterShift";
 import { loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
 import styles from "../../components/RosterControls.module.css";
@@ -717,6 +718,7 @@ export default function RosterWeek() {
     start: "10:30", end: "17:00", note: "", date: "",
   });
   const [unEditing, setUnEditing] = useState<UnavailOccurrence>();
+  const [serverAvailabilityConflicts, setServerAvailabilityConflicts] = useState<AvailabilityConflict[]>();
 
   const [drawerStartTime, setDrawerStartTime] = useState<string>("17:00");
   const [drawerEndTime, setDrawerEndTime] = useState<string>("21:00");
@@ -1293,6 +1295,7 @@ export default function RosterWeek() {
   }, [payRates]);
 
   const activeProfiles = useMemo(() => profiles.filter((profile) => profile.is_active === true), [profiles]);
+  const effectiveWork = useMemo(() => effectiveRosterIntervals(coverageRows ?? []), [coverageRows]);
 
   const skippedRuleIds = useMemo(() => new Set<number>(recOverrides.filter(row => row.week_start === weekStart)
     .map(row => row.rule_id)), [recOverrides, weekStart]);
@@ -1340,7 +1343,7 @@ export default function RosterWeek() {
     return occ;
   }, [recRules, weekStart, recOverrides]);
 
-  const allEvents = useMemo(() => {
+  const allEvents = useMemo<UnavailOccurrence[]>(() => {
     const one = oneOff.map((u) => ({
       kind: "oneoff" as const,
       id: u.id,
@@ -1352,6 +1355,17 @@ export default function RosterWeek() {
     }));
     return [...one, ...recurringOccurrences];
   }, [oneOff, recurringOccurrences]);
+
+  const availabilityAlerts = useMemo(() => {
+    const alerts = new Set<number>();
+    for (const event of allEvents) {
+      if (event.isSkippedThisWeek || getEventCategory(event.reason, event.kind) !== "UNAVAILABLE") continue;
+      for (const conflict of availabilityConflicts(effectiveWork, event.staff_id, event.start_at, event.end_at)) {
+        alerts.add(conflict.shiftId);
+      }
+    }
+    return alerts;
+  }, [allEvents, effectiveWork]);
 
   const eventGrid = useMemo(() => {
     const g: Record<string, UnavailOccurrence[][]> = {};
@@ -1744,6 +1758,7 @@ export default function RosterWeek() {
     const dayIdx = dayIndexFromISO(r.shift_start);
 
     setDrawerEditDate(melbourneDate(Date.parse(r.shift_start)));
+    resetAvailability(melbourneDate(Date.parse(r.shift_start)));
     setDrawerOriginal(r);
     setDrawerCustom(!shiftsPresets.some(p => p.start === fmtTime(r.shift_start) && p.end === fmtTime(r.shift_end)));
     setDrawerStaffId(r.staff_id);
@@ -1787,6 +1802,7 @@ export default function RosterWeek() {
     setDrawerStaffId(staffId);
     setDrawerReassignStaffId(staffId);
     setDrawerDayIdx(dayIdx);
+    resetAvailability(shiftRosterDate(weekStart, dayIdx));
 
     setDrawerTab("leave");
     setDrawerMode("add");
@@ -1806,8 +1822,9 @@ export default function RosterWeek() {
 
   const drawerDayEvents = useMemo(() => {
     if (!drawerStaffId) return [];
+    if (drawerTab === "unavail" && (!isRosterDate(unDraft.date) || rosterWeekStart(unDraft.date) !== weekStart)) return [];
     return (eventGrid[drawerStaffId]?.[drawerDayIdx] ?? []) as UnavailOccurrence[];
-  }, [eventGrid, drawerStaffId, drawerDayIdx]);
+  }, [eventGrid, drawerStaffId, drawerDayIdx, drawerTab, unDraft.date, weekStart]);
 
   const drawerLeavesInCell = useMemo(
     () =>
@@ -1916,11 +1933,13 @@ export default function RosterWeek() {
 
   function resetAvailability(date: string) {
     setUnEditing(undefined);
+    setServerAvailabilityConflicts(undefined);
     setUnDraft({ kind: "oneoff", mode: "all", start: "10:30", end: "17:00", note: "", date });
   }
   function editAvailabilityEvent(event: UnavailOccurrence) {
     if (drawerDirty && !confirm("Discard unsaved changes and open this unavailable record?")) return;
     setDrawerDirty(false);
+    setServerAvailabilityConflicts(undefined);
     setUnEditing(event);
     setUnDraft({ kind: event.kind, mode: isAllDayWindow(event.start_at, event.end_at) ? "all" : "specific",
       start: fmtTime(event.start_at), end: fmtTime(event.end_at), note: event.reason ?? "",
@@ -1928,9 +1947,8 @@ export default function RosterWeek() {
   }
   async function saveAvailability() {
     if (drawerLock.current) return;
-    const date = unDraft.date || shiftRosterDate(weekStart, drawerDayIdx);
-    const bounds = availabilityTimes(date, unDraft.mode, unDraft.start, unDraft.end);
-    if (!drawerStaffId || !bounds || (unDraft.mode === "specific" && unDraft.start === unDraft.end)) {
+    const date = unDraft.date;
+    if (!drawerStaffId || !draftBounds) {
       setMsg("Choose an employee and a valid time range."); return;
     }
     if (unDraft.kind === "oneoff" && isLegacyLeave(unDraft.note)) {
@@ -1946,15 +1964,25 @@ export default function RosterWeek() {
       } : { reason: unEditing.reason, start_at: unEditing.start_at, end_at: unEditing.end_at });
       const res = await fetch("/api/manager/roster-availability", { method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${data.session.access_token}` },
-        body: JSON.stringify({ ...unDraft, date, staffId: drawerStaffId, id: unEditing?.id, previous }) });
+        body: JSON.stringify({ ...unDraft, date, staffId: drawerStaffId, id: unEditing?.id, previous,
+          acknowledged: availabilityConflictKeys(previewAvailabilityConflicts) }) });
       const response = await res.json();
+      if (res.status === 409 && Array.isArray(response.conflicts)) {
+        setServerAvailabilityConflicts(response.conflicts);
+        setMsg("Check the shifts below before saving.");
+        return;
+      }
       if (!res.ok) throw new Error(response.error ?? "Unable to save unavailability.");
-      const ids = new Set(effectiveRosterIntervals(coverageRows ?? []).filter(row => row.shift.staff_id === drawerStaffId &&
-        row.start < Date.parse(bounds.endISO) && row.end > Date.parse(bounds.startISO)).map(row => row.shift.id));
-      const affected = ids.size ? ` ${ids.size} existing ${ids.size === 1 ? "shift overlaps" : "shifts overlap"} this time; none were changed.` : "";
-      setMsg("Unavailability saved." + affected + (unDraft.kind === "recurring" ? " Check future weeks for conflicts." : ""));
       closeDrawer();
-      await Promise.all([loadOneOffUnavailability(), loadRecurringRules(), loadRecurringOverrides()]);
+      if (rosterWeekStart(date) !== weekStart || (dayView && date !== selectedDate)) {
+        setSelectedDate(date);
+      }
+      if (rosterWeekStart(date) === weekStart) {
+        await Promise.all([loadOneOffUnavailability(), loadRecurringRules(), loadRecurringOverrides()]);
+      }
+      const count = Number(response.conflictCount) || 0;
+      const affected = count ? ` ${count} existing ${count === 1 ? "shift overlaps" : "shifts overlap"} this time; none were changed.` : "";
+      setMsg("Unavailability saved." + affected);
     } catch (err) { setMsg(err instanceof Error ? err.message : "Unable to save unavailability."); }
     finally { drawerLock.current = false; setDrawerSaving(false); }
   }
@@ -2147,6 +2175,12 @@ export default function RosterWeek() {
     Date.parse(row.shift_end) > Date.parse(dayWindow.startISO) &&
     !["CANCELLED", "DELETED"].includes(String(row.shift_status ?? "SCHEDULED").toUpperCase()))
     .sort((a, b) => Date.parse(a.shift_start) - Date.parse(b.shift_start) || a.id - b.id);
+  const draftBounds = drawerTab === "unavail" && isRosterDate(unDraft.date) &&
+    (unDraft.mode === "all" || (unDraft.start && unDraft.end && unDraft.start !== unDraft.end))
+    ? availabilityTimes(unDraft.date, unDraft.mode, unDraft.start, unDraft.end) : null;
+  const previewAvailabilityConflicts = serverAvailabilityConflicts ?? (draftBounds && !unEditing?.isSkippedThisWeek
+    ? availabilityConflicts(effectiveWork, drawerStaffId, draftBounds.startISO, draftBounds.endISO) : []);
+  const occurrenceLabel = unDraft.kind === "recurring" ? " on this date. Other weeks may differ." : "";
   const busy = copyLoading || ratesLoading || pubLoading;
   return (
     <div className={`${styles.shell} ${styles.rosterPage} ${dayView ? styles.desktopDay : styles.mobileWeekView}`}>
@@ -2169,7 +2203,7 @@ export default function RosterWeek() {
         role="dialog"
         aria-modal={drawerOpen || undefined}
         aria-label="Manage Roster"
-        onChangeCapture={() => setDrawerDirty(true)}
+        onChangeCapture={() => { setDrawerDirty(true); setServerAvailabilityConflicts(undefined); }}
         style={{
           position: "fixed",
           top: 0,
@@ -2222,7 +2256,8 @@ export default function RosterWeek() {
             ) : null}
           </div>
           <div>
-            <b>Date:</b> {drawerMode === "edit" ? rosterDateLabel(drawerEditDate) : rosterDateLabel(shiftRosterDate(weekStart, drawerDayIdx))}
+            <b>Date:</b> {drawerTab === "unavail" ? (isRosterDate(unDraft.date) ? rosterDateLabel(unDraft.date) : "—")
+              : drawerMode === "edit" ? rosterDateLabel(drawerEditDate) : rosterDateLabel(shiftRosterDate(weekStart, drawerDayIdx))}
           </div>
           {drawerDayDate && holidayMap[toISODate(drawerDayDate)] ? (
             <div style={{ marginTop: 6, color: HOLIDAY_TEXT, fontWeight: 800 }}>
@@ -2375,14 +2410,11 @@ export default function RosterWeek() {
             {drawerStaffId && !drawerStaffActive && <option value={drawerStaffId}>{staffName(drawerStaffId)} (inactive)</option>}
           </select></label> : <p>{staffName(drawerStaffId)}</p>}
           {!unEditing && <label>Unavailable date <input type="date" aria-label="Unavailable date" value={unDraft.date}
-            min={weekStart} max={shiftRosterDate(weekStart, 6)} disabled={drawerSaving}
+            disabled={drawerSaving}
             onChange={event => {
               const date = event.target.value;
-              const dayIdx = weekDates.indexOf(date);
-              if (dayIdx === -1) return;
-              setDrawerDayIdx(dayIdx);
+              if (isRosterDate(date)) setDrawerDayIdx((rosterWeekday(date) + 3) % 7);
               setUnDraft(value => ({ ...value, date }));
-              setDrawerDirty(true);
             }} style={inputStyle("100%")} /></label>}
           {unEditing && unDraft.date !== shiftRosterDate(weekStart, drawerDayIdx) &&
             <p className={styles.dateLabel}>Period starts {rosterDateLabel(unDraft.date)}</p>}
@@ -2400,6 +2432,7 @@ export default function RosterWeek() {
                   onChange={event => setUnDraft(value => ({ ...value, end: event.target.value }))} /></label>
               </div>
               <p>Other hours remain available. An earlier end time means the next day.</p>
+              {unDraft.start && unDraft.end && !draftBounds && <p role="alert">Enter a valid range with different start and end times (Melbourne).</p>}
             </>}
           </fieldset>
           <p><label>Repeats <select style={inputStyle("100%")} value={unDraft.kind} disabled={!!unEditing || drawerSaving}
@@ -2408,8 +2441,19 @@ export default function RosterWeek() {
           </select></label></p>
           <p><label>Optional note <input value={unDraft.note} maxLength={500} disabled={drawerSaving} style={inputStyle("100%")}
             onChange={event => setUnDraft(value => ({ ...value, note: event.target.value }))} /></label></p>
-          {actionButton(drawerSaving ? "Saving…" : "Save Unavailability", saveAvailability, {
-            primary: true, disabled: !drawerStaffId || drawerSaving || (!drawerStaffActive && !unEditing),
+          {draftBounds && drawerStaffId && <div role="status" className={previewAvailabilityConflicts.length ? styles.availabilityAlert : undefined}>
+            {previewAvailabilityConflicts.length > 0 ? <><strong>Overlaps an existing roster shift{occurrenceLabel || "."}</strong>
+              <ul>{previewAvailabilityConflicts.map(({ shiftId, start, end }) => <li key={`${shiftId}:${start}`}>
+                {rosterDateLabel(melbourneDate(start))} · {melbourneTime(start)}–{melbourneTime(end)}
+                {melbourneDate(start) !== melbourneDate(end) ? ` (${rosterDateLabel(melbourneDate(end))})` : ""}
+              </li>)}</ul>
+              <small>Saving records unavailability only. Review or arrange cover for the shift separately.</small></>
+              : <small>{unEditing?.isSkippedThisWeek ? "This weekly rule is skipped on the selected date."
+                : unDraft.kind === "recurring" ? "Conflict checks apply to the selected date. Other weeks may differ."
+                : "The roster is checked again on save."}</small>}
+          </div>}
+          {actionButton(drawerSaving ? "Saving…" : previewAvailabilityConflicts.length ? "Save Despite Conflict" : "Save Unavailability", saveAvailability, {
+            primary: true, disabled: !drawerStaffId || !draftBounds || drawerSaving || (!drawerStaffActive && !unEditing),
           })}
           {unEditing && actionButton("New Unavailability", () => {
             if (!drawerDirty || confirm("Discard unsaved changes and add a new unavailable record?")) {
@@ -2584,13 +2628,13 @@ export default function RosterWeek() {
             onPick={selectRosterDate} onToday={() => selectRosterDate(melbourneDate())} /></div>
           <div className={styles.controls}>
             <button type="button" className={styles.primary} disabled={busy} onClick={() => setCreateAt({ date: selectedDate })}>Add Shift</button>
+            {subtleButton("Add Unavailability", () => openDrawerForUnavailable("", weekDates.indexOf(selectedDate)), { disabled: busy })}
             {badge(isPublished ? "PUBLISHED" : "DRAFT", isPublished ? "green" : "yellow")}
             {!isPublished && actionButton("Publish Week", publishWeek, { disabled: busy })}
           </div>
           <details style={{ marginTop: 10 }}>
             <summary>More</summary>
             <div className={styles.controls} style={{ marginTop: 8 }}>
-              {!dayView && subtleButton("Add Unavailability", () => openDrawerForUnavailable("", Math.max(0, weekDates.indexOf(selectedDate))), { disabled: busy })}
               {subtleButton("Copy Previous Week", handleCopyFromPreviousWeek, { disabled: busy })}
               {subtleButton("Update Rates", async () => {
                 if (confirm("Apply the latest pay rates to all shifts in this week?")) await applyLatestRatesForWeek();
@@ -2640,6 +2684,7 @@ export default function RosterWeek() {
                   <div><strong>{staffName(row.staff_id)}</strong>
                     <span>{startDay < selectedDate ? "Previous day " : ""}{fmtTime(row.shift_start)}–{fmtTime(row.shift_end)}{endDay > startDay ? " (overnight)" : ""}</span>
                     {status && <small>{status}</small>}
+                    {availabilityAlerts.has(row.id) && <small className={styles.availabilityFlag}>Unavailability conflict</small>}
                   </div>
                   <details><summary aria-label={`Shift actions: ${staffName(row.staff_id)}`}>⋯</summary>
                     <div className={styles.controls}><button type="button" onClick={() => {
@@ -2655,9 +2700,6 @@ export default function RosterWeek() {
           </div>
           <section className={styles.panel} aria-label="Daily unavailability">
             <div className={styles.dayHead}><h2>Unavailability</h2>
-              <button type="button" onClick={() => openDrawerForUnavailable("", (rosterWeekday(selectedDate) + 3) % 7)}>
-                Add Unavailability
-              </button>
             </div>
             {Object.entries(eventGrid).flatMap(([staffId, days]) => (days[(rosterWeekday(selectedDate) + 3) % 7] ?? [])
               .filter(event => getEventCategory(event.reason, event.kind) === "UNAVAILABLE")
@@ -3042,6 +3084,7 @@ export default function RosterWeek() {
                                   ) : null}
 
                                   {note ? <div style={{ fontSize: 11, color: MUTED, marginTop: 4 }}>Note: {note}</div> : null}
+                                  {availabilityAlerts.has(r.shift_id) && <small className={styles.availabilityFlag}>Unavailability conflict</small>}
 
                                   <div className={styles.rosterInlineSummary}>
                                     {r.hours_worked.toFixed(2)}h · {fmtMoney(r.estimated_wage ?? 0)}
