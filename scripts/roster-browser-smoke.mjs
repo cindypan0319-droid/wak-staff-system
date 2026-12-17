@@ -40,6 +40,8 @@ const clocks = [
 ];
 const unavailable = [{ id: 88, store_id: store, staff_id: jamie.id, reason: "Appointment (demo)",
   start_at: rosterShiftTimes(date, "10:30", "15:00").startISO, end_at: rosterShiftTimes(date, "10:30", "15:00").endISO }];
+const recurringUnavailable = [];
+const unavailableWithoutRateIds = new Set();
 const history = [];
 const staffingRows = [];
 const manualRows = [];
@@ -138,7 +140,8 @@ const fixture = createServer(async (req, res) => {
       manualRows.push(row);
       return reply(200, row.id);
     }
-    const collection = table === "shifts" ? shifts : table === "staff_unavailability" ? unavailable : null;
+    const collection = table === "shifts" ? shifts : table === "staff_unavailability" ? unavailable
+      : table === "staff_unavailability_recurring" ? recurringUnavailable : null;
     if (!collection || (!server && (!actor || actor.role === "STAFF"))) return reply(403, {});
     if (req.method === "POST") {
       collection.push({ id: seq++, parent_shift_id: null, ...body });
@@ -151,9 +154,11 @@ const fixture = createServer(async (req, res) => {
     return reply(200, req.headers.accept?.includes("vnd.pgrst.object") ? selected[0] : selected);
   }
   let list = table === "profiles" ? actors
-    : table === "staff_pay_rates" ? actors.map(actor => ({ staff_id: actor.id, store_id: store, ...rate, updated_at: ratesUpdatedAt }))
+    : table === "staff_pay_rates" ? actors.filter(actor => !unavailableWithoutRateIds.has(actor.id))
+      .map(actor => ({ staff_id: actor.id, store_id: store, ...rate, updated_at: ratesUpdatedAt }))
     : table === "shifts" ? shifts : table === "time_clock" ? clocks
-    : table === "staff_unavailability" ? unavailable : table === "work_periods" ? history
+    : table === "staff_unavailability" ? unavailable : table === "staff_unavailability_recurring" ? recurringUnavailable
+    : table === "work_periods" ? history
     : table === "roster_staffing_changes" ? staffingRows : table === "wak_manual_work_records" ? manualRows
     : table === "shift_costs" ? shifts.map(s => ({
       ...s, shift_id: s.id, hours_worked: 4, applied_rate: s.hourly_rate, estimated_wage: 4 * s.hourly_rate,
@@ -239,7 +244,8 @@ try {
   await shot(mobile, "03-mobile-unavailability");
   await editor.getByRole("radio", { name: "All day" }).check();
   assert.equal(await editor.getByLabel("Unavailable From").count(), 0);
-  await button(editor, "Save Unavailability").click();
+  await editor.getByText("Overlaps an existing roster shift.", { exact: true }).waitFor();
+  await button(editor, "Save Despite Conflict").click();
   await dayView.getByText("Jamie (demo) · All day unavailable", { exact: true }).waitFor();
   assert.equal(shifts.length, 4);
   await mobile.getByText("More", { exact: true }).click();
@@ -287,13 +293,11 @@ try {
   await weeklyPayroll.getByText("Sales & labour details", { exact: true }).click();
   assert.equal(await weeklyPayroll.getByRole("list", { name: "Daily payroll and sales" }).getByRole("listitem").count(), 7);
   await weeklyPayroll.getByText("Sales & labour details", { exact: true }).click();
-  await desktop.getByText("More", { exact: true }).click();
   await button(desktop, "Add Unavailability").click();
   await desktopEditor.getByLabel("Unavailable date", { exact: true }).fill("2026-11-21");
   await desktopEditor.getByText(/Saturday 21 November 2026/).first().waitFor();
   desktop.once("dialog", dialog => dialog.accept());
   await desktopEditor.getByRole("button", { name: "Close Editor", exact: true }).click();
-  await desktop.getByText("More", { exact: true }).click();
   await shot(desktop, "05-desktop-roster");
 
   const clock = await pageFor(alex, 390, "/manager/clock-adjustment?date=" + date);
@@ -601,6 +605,47 @@ try {
   assert.equal(await coverPayroll.getByText("Rostered cover — no clock", { exact: true }).count(), 0);
   await coverPayroll.reload();
   await coverPayroll.getByText(/^10.50h recorded work/).waitFor();
+
+  const unavailabilityDate = "2026-12-01", otherWeek = "2026-12-08";
+  shifts.push(shift(270, sam, unavailabilityDate, "17:00", "21:00"),
+    shift(271, sam, otherWeek, "17:00", "21:00"), shift(272, sam, otherWeek, "13:00", "16:00", { shift_status: "CANCELLED" }));
+  unavailableWithoutRateIds.add(sam.id);
+  const beforeAvailability = JSON.stringify([shifts, clocks, manualRows]);
+  const unavailablePage = await pageFor(alex, 390, "/manager/roster-week?date=" + unavailabilityDate);
+  await button(unavailablePage, "Add Unavailability").click();
+  const unavailableDrawer = unavailablePage.getByRole("dialog", { name: "Manage Roster" });
+  const selectPeriod = async (from, until) => {
+    await unavailableDrawer.getByRole("radio", { name: "Specific times" }).check();
+    await unavailableDrawer.getByLabel("Unavailable From").fill(from);
+    await unavailableDrawer.getByLabel("Unavailable Until").fill(until);
+  };
+  await unavailableDrawer.getByLabel("Availability Employee").selectOption(sam.id);
+  await selectPeriod("14:30", "17:00");
+  await button(unavailableDrawer, "Save Unavailability").click();
+  await unavailablePage.getByText("Sam (demo) · Unavailable 14:30–17:00", { exact: true }).waitFor();
+  assert.equal(await unavailablePage.getByText("Unavailability conflict", { exact: true }).filter({ visible: true }).count(), 0);
+
+  await button(unavailablePage, "Add Unavailability").click();
+  await unavailableDrawer.getByLabel("Availability Employee").selectOption(sam.id);
+  await unavailableDrawer.getByLabel("Unavailable date").fill(otherWeek);
+  await selectPeriod("15:00", "18:00");
+  await unavailableDrawer.getByLabel("Repeats").selectOption("recurring");
+  const existing = recurringUnavailable.length;
+  await button(unavailableDrawer, "Save Unavailability").click();
+  await unavailableDrawer.getByText("Overlaps an existing roster shift on this date. Other weeks may differ.", { exact: true }).waitFor();
+  await unavailableDrawer.getByText(rosterDateLabel(otherWeek) + " · 17:00–18:00", { exact: true }).waitFor();
+  assert.equal(recurringUnavailable.length, existing);
+  await shot(unavailablePage, "12-mobile-unavailability-conflict");
+  await button(unavailableDrawer, "Save Despite Conflict").click();
+  await unavailablePage.getByText("Unavailability saved. 1 existing shift overlaps this time; none were changed.", { exact: true }).waitFor();
+  await unavailablePage.getByText("Sam (demo) · Unavailable 15:00–18:00", { exact: true }).waitFor();
+  await unavailablePage.getByText("Unavailability conflict", { exact: true }).filter({ visible: true }).waitFor();
+  assert.equal(recurringUnavailable.length, existing + 1);
+  assert.equal(JSON.stringify([shifts, clocks, manualRows]), beforeAvailability);
+  const persistedAvailability = await pageFor(alex, 1440, "/manager/roster-week?date=" + otherWeek);
+  await persistedAvailability.getByRole("table").getByText("Unavailability conflict", { exact: true }).waitFor();
+  const deniedAvailability = await api(jamie, "roster-availability", { kind: "oneoff", mode: "all", staffId: sam.id, date: otherWeek, note: "" });
+  assert.equal(deniedAvailability.status, 403);
   assert.deepEqual(errors, []);
   console.log("Browser checks: roster, mobile, payroll review, batch attendance, shift-status safeguards, clock and manual cover, refresh, and no duplicate attendance.");
 } finally {

@@ -1,4 +1,20 @@
-import { melbourneDate, melbourneTime, rosterBounds, rosterShiftTimes } from "./rosterCalendar";
+import { effectiveRosterIntervals, melbourneDate, melbourneTime, rosterBounds, rosterShiftTimes } from "./rosterCalendar";
+
+export type AvailabilityConflict = { shiftId: number; start: number; end: number };
+
+export function availabilityConflicts(
+  roster: ReturnType<typeof effectiveRosterIntervals>, staffId: string, startISO: string, endISO: string,
+): AvailabilityConflict[] {
+  const from = Date.parse(startISO), to = Date.parse(endISO);
+  if (!(from < to)) return [];
+  return roster
+    .filter(row => row.shift.staff_id === staffId && row.start < to && row.end > from)
+    .map(row => ({ shiftId: row.shift.id, start: Math.max(row.start, from), end: Math.min(row.end, to) }))
+    .sort((a, b) => a.start - b.start || a.end - b.end || a.shiftId - b.shiftId);
+}
+
+export const availabilityConflictKeys = (conflicts: AvailabilityConflict[]) =>
+  conflicts.map(({ shiftId, start, end }) => `${shiftId}:${start}:${end}`);
 
 export function workRangesOverlap(a: string, b: string, c: string, d: string) {
   return Date.parse(a) < Date.parse(d) && Date.parse(c) < Date.parse(b);
