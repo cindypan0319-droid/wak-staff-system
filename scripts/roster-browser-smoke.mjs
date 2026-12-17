@@ -57,8 +57,7 @@ const fixture = createServer(async (req, res) => {
   if (req.method === "OPTIONS") return res.writeHead(204).end();
   if (url.pathname === "/auth/v1/user") return actor ? reply(200, actor.user) : reply(401, {});
   if (!url.pathname.startsWith("/rest/v1/")) return reply(404, {});
-  const filter = (row) => [...url.searchParams].every(([key, val]) => {
-    if (["select", "order", "limit", "offset"].includes(key)) return true;
+  const matches = (row, key, val) => {
     const dot = val.indexOf(".");
     const op = val.slice(0, dot), operand = val.slice(dot + 1);
     const field = row[key];
@@ -72,7 +71,30 @@ const fixture = createServer(async (req, res) => {
       return op === "lt" ? a < b : op === "lte" ? a <= b : op === "gt" ? a > b : a >= b;
     }
     return true;
-  });
+  };
+  const expression = (row, expr) => {
+    const group = expr.match(/^(and|or)\((.*)\)$/);
+    if (group) {
+      const parts = [];
+      let depth = 0, start = 0;
+      for (let i = 0; i < group[2].length; i++) {
+        const char = group[2][i];
+        if (char === "(") depth++;
+        if (char === ")") depth--;
+        if (char === "," && depth === 0) {
+          parts.push(group[2].slice(start, i));
+          start = i + 1;
+        }
+      }
+      parts.push(group[2].slice(start));
+      return group[1] === "and" ? parts.every(part => expression(row, part)) : parts.some(part => expression(row, part));
+    }
+    const dot = expr.indexOf(".");
+    return dot > 0 && matches(row, expr.slice(0, dot), expr.slice(dot + 1));
+  };
+  const filter = row => [...url.searchParams].every(([key, val]) =>
+    ["select", "order", "limit", "offset"].includes(key) ||
+    (key === "or" ? expression(row, `or${val}`) : matches(row, key, val)));
   if (req.method === "POST" || req.method === "PATCH") {
     const server = req.headers.authorization === "Bearer fixture-only-server";
     const chunks = [];
@@ -440,8 +462,105 @@ try {
   const recovered = await api(alex, "manual-work", { action: "confirm_roster", shifts: [selected4] });
   assert.equal((await recovered.json()).results[0].status, "confirmed");
   assert.equal(manualRows.filter(r => r.matched_shift_id === 4 && r.status === "READY").length, 1);
+
+  const auditDate = "2026-11-27";
+  const absentShift = shift(201, sam, auditDate, "17:00", "21:00");
+  const originalShift = shift(202, alex, auditDate, "10:30", "17:00");
+  const workedShift = shift(203, alex, auditDate, "17:00", "21:00");
+  shifts.push(absentShift, originalShift, workedShift);
+  const actualCover = rosterShiftTimes(auditDate, "10:45", "14:00");
+  const overnightDate = "2026-11-29", overnight = rosterShiftTimes(overnightDate, "16:00", "05:00");
+  clocks.push(
+    { id: 201, shift_id: null, staff_id: jamie.id, clock_in_at: actualCover.startISO, clock_out_at: actualCover.endISO },
+    { id: 202, shift_id: workedShift.id, staff_id: alex.id, clock_in_at: workedShift.shift_start, clock_out_at: workedShift.shift_end },
+    { id: 203, shift_id: null, staff_id: sam.id, clock_in_at: overnight.startISO, clock_out_at: overnight.endISO },
+  );
+  const deviceRecords = JSON.stringify(clocks);
+  const restore = await pageFor(alex, 390, "/manager/clock-adjustment?date=" + auditDate);
+  const compare = restore.getByLabel("Roster and clock comparison");
+  await compare.getByText("Device clock", { exact: true }).first().waitFor();
+  await compare.getByText("Attendance hours", { exact: true }).first().waitFor();
+  assert(await restore.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  const missingSam = restore.getByRole("region", { name: "Needs attention" }).getByRole("listitem").filter({ hasText: "Sam (demo)" });
+  await missingSam.getByText("Shift status", { exact: true }).click();
+  restore.once("dialog", dialog => dialog.dismiss());
+  await button(missingSam, "Mark Absent").click();
+  assert.equal(absentShift.shift_status, "SCHEDULED");
+  restore.once("dialog", dialog => dialog.accept());
+  await button(missingSam, "Mark Absent").click();
+  await restore.getByText("Shift status set to Absent.", { exact: true }).waitFor();
+  assert.equal(absentShift.shift_status_updated_by, alex.id);
+  const status = restore.getByRole("region", { name: "Other roster statuses" });
+  await status.getByText("Shift status", { exact: true }).click();
+  restore.once("dialog", dialog => dialog.accept());
+  await button(status, "Restore Scheduled").click();
+  await restore.getByText("Shift status set to Scheduled.", { exact: true }).waitFor();
+  const expectedStatus = row => ({ status: row.shift_status, staff: row.staff_id, start: row.shift_start, end: row.shift_end,
+    updated: row.shift_status_updated_at ?? null });
+  const deniedAbsent = await api(alex, "attendance-status", { id: workedShift.id, status: "ABSENT", expected: expectedStatus(workedShift) }, "PATCH");
+  assert.equal(deniedAbsent.status, 409);
+  assert.match((await deniedAbsent.json()).error, /device clock exists/);
+  const reviewedShift = shifts.find(row => row.id === 2);
+  const historyDenied = await api(alex, "attendance-status", { id: reviewedShift.id, status: "ABSENT", expected: expectedStatus(reviewedShift) }, "PATCH");
+  assert.equal(historyDenied.status, 409);
+  const staffDenied = await api(jamie, "attendance-status", { id: workedShift.id, status: "WORKED", expected: expectedStatus(workedShift) }, "PATCH");
+  assert.equal(staffDenied.status, 403);
+  const clocked = restore.getByRole("region", { name: "Attendance records" });
+  const recordedAlex = clocked.getByRole("listitem").filter({ hasText: "Alex (demo)" });
+  await recordedAlex.getByText("Shift status", { exact: true }).click();
+  restore.once("dialog", dialog => dialog.accept());
+  await button(recordedAlex, "Mark Worked").click();
+  await restore.getByText("Shift status set to Worked.", { exact: true }).waitFor();
+  assert.equal(workedShift.shift_status, "WORKED");
+  const staleStatus = await api(alex, "attendance-status", { id: workedShift.id, status: "ABSENT",
+    expected: { ...expectedStatus(workedShift), status: "SCHEDULED" } }, "PATCH");
+  assert.match((await staleStatus.json()).error, /shift changed/i);
+  const proposal = clocked.getByText("Review possible cover", { exact: true });
+  await proposal.click();
+  await clocked.getByText("Overlap: 10:45–14:00", { exact: true }).waitFor();
+  await shot(restore, "11-mobile-restored-attendance");
+  restore.once("dialog", dialog => dialog.accept());
+  await button(clocked, "Use as Cover for Alex (demo)").click();
+  await restore.getByText("Actual cover saved. Device times were not changed.", { exact: true }).waitFor();
+  assert.equal(originalShift.shift_status, "COVERED");
+  assert.equal(shifts.filter(row => row.parent_shift_id === originalShift.id).length, 1);
+  const replay = { date: auditDate, start: "10:45", end: "14:00", staffId: jamie.id, coverShiftId: originalShift.id,
+    attendanceClock: { id: 201, start: Date.parse(actualCover.startISO), end: Date.parse(actualCover.endISO) } };
+  assert.equal((await api(alex, "roster-shifts", replay)).status, 200);
+  assert.equal(shifts.filter(row => row.parent_shift_id === originalShift.id).length, 1);
+  const staleCover = await api(alex, "roster-shifts", { ...replay, attendanceClock: { ...replay.attendanceClock, start: 0 } });
+  assert.equal(staleCover.status, 409);
+  assert.equal(JSON.stringify(clocks), deviceRecords);
+  unavailable.push({ id: 205, store_id: store, staff_id: sam.id, start_at: absentShift.shift_start, end_at: absentShift.shift_end, reason: "Annual Leave" });
+  const leaveDenied = await api(alex, "attendance-status", { id: absentShift.id, status: "ABSENT", expected: expectedStatus(absentShift) }, "PATCH");
+  assert.match((await leaveDenied.json()).error, /leave/);
+  const splitDate = "2026-11-28", split = shift(204, sam, splitDate, "10:30", "17:00");
+  shifts.push(split);
+  const segments = [
+    [205, sam, "10:30", "12:00", split.id],
+    [206, jamie, "12:00", "14:00", null],
+    [207, alex, "14:00", "17:00", null],
+  ];
+  for (const [id, staff, start, end, shiftId] of segments) {
+    const span = rosterShiftTimes(splitDate, start, end);
+    clocks.push({ id, shift_id: shiftId, staff_id: staff.id, clock_in_at: span.startISO, clock_out_at: span.endISO });
+  }
+  const splitDeviceRecords = JSON.stringify(clocks);
+  for (const [id, staff, start, end] of segments.slice(1)) {
+    const row = clocks.find(item => item.id === id);
+    const response = await api(alex, "roster-shifts", { date: splitDate, start, end, staffId: staff.id, coverShiftId: split.id,
+      attendanceClock: { id, start: Date.parse(row.clock_in_at), end: Date.parse(row.clock_out_at) } });
+    assert.equal(response.status, 201, await response.text());
+  }
+  assert.equal(shifts.filter(row => row.parent_shift_id === split.id).length, 2);
+  assert.equal(JSON.stringify(clocks), splitDeviceRecords);
+  const splitPayroll = await pageFor(alex, 1366, `/owner/staff-summary?from=${splitDate}&to=${splitDate}`);
+  await splitPayroll.getByText(/^6.50h recorded work/).waitFor();
+  const late = await pageFor(alex, 390, "/manager/clock-adjustment?date=" + overnightDate);
+  await late.getByText("Crosses midnight", { exact: true }).waitFor();
+  await late.getByText("Long shift · over 12 hours", { exact: true }).waitFor();
   assert.deepEqual(errors, []);
-  console.log("Browser checks: roster, mobile, role and cover protection, payroll review, batch roster attendance, stale records, retries and no duplicate clocks or shifts.");
+  console.log("Browser checks: roster, mobile, payroll review, batch attendance, shift-status conflict and history safeguards, actual cover, clock alerts, and no duplicate clocks or shifts.");
 } finally {
   await browser?.close();
   server.kill();

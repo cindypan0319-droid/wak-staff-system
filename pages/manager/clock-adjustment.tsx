@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Head from "next/head";
 import { supabase } from "../../lib/supabaseClient";
 import { readCurrentProfile, readCurrentUser } from "../../lib/authGuard";
-import { clockDates, isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterInstant, shiftRosterDate, type ClockDateMode } from "../../lib/rosterCalendar";
+import { clockDates, isRosterDate, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterInstant, rosterShiftTimes, shiftRosterDate, type ClockDateMode } from "../../lib/rosterCalendar";
 import { workRangesOverlap } from "../../lib/rosterAvailability";
-import { changeManualWork, hasClockConflict, loadManualWork, manualPay, type ManualWork } from "../../lib/manualWork";
+import { changeManualWork, hasClockConflict, loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
 import { rosterAttendanceIssue, ROSTER_ATTENDANCE_BATCH_LIMIT, ROSTER_ATTENDANCE_NOTE, type RosterAttendanceResult } from "../../lib/rosterAttendance";
+import { actualCoverWindow, attendanceStatuses, clockReviewAlerts, clockReviewBounds, type AttendanceStatus } from "../../lib/clockAttendanceReview";
+import { saveRosterShift } from "../../lib/saveRosterShift";
 import ManualWorkDialog from "../../components/ManualWorkDialog";
 import styles from "../../components/RosterControls.module.css";
 
@@ -13,6 +15,7 @@ type Shift = {
   id: number; staff_id: string; shift_start: string; shift_end: string; shift_status: string | null;
   parent_shift_id: number | null; covered_by_staff_id: string | null; cover_note: string | null;
   break_minutes: number | null; hourly_rate: number | null;
+  shift_status_updated_at: string | null;
 };
 type Clock = {
   id: number; staff_id: string; shift_id: number | null; clock_in_at: string | null; clock_out_at: string | null;
@@ -120,7 +123,7 @@ export default function ClockAdjustmentPage() {
       const clockMin = new Date(Date.parse(startISO) - 24 * 3600000).toISOString();
       const [shifts, clocks, people, rates, manual] = await Promise.all([
         readPages((a, b) => supabase.from("shifts")
-          .select("id,staff_id,shift_start,shift_end,shift_status,parent_shift_id,covered_by_staff_id,cover_note,break_minutes,hourly_rate")
+          .select("id,staff_id,shift_start,shift_end,shift_status,shift_status_updated_at,parent_shift_id,covered_by_staff_id,cover_note,break_minutes,hourly_rate")
           .eq("store_id", store).lt("shift_start", endISO).gt("shift_end", startISO)
           .order("shift_start").order("id").range(a, b)),
         readPages((a, b) => supabase.from("time_clock").select("*")
@@ -179,6 +182,12 @@ export default function ClockAdjustmentPage() {
         ? "A device clock overlaps this shift. Review it first." : null),
   }));
   const queued = missingRows.filter(row => selected.includes(row.shift.id) && !row.issue).map(row => row.shift);
+  const statusOnly = (ready ? data?.shifts ?? [] : []).filter(shift => {
+    const date = melbourneDate(Date.parse(shift.shift_start));
+    return date >= range.start && date <= range.end && (filter === "all" || filter === shift.staff_id) &&
+      ["ABSENT", "CANCELLED", "SICK", "COVERED"].includes(shift.shift_status ?? "") &&
+      !records.some(row => row.shift?.id === shift.id);
+  });
   const people = data?.people ?? [];
   const name = (id: string) => {
     const person = people.find(row => row.id === id);
@@ -248,6 +257,87 @@ export default function ClockAdjustmentPage() {
       }).join(" "));
     } catch {
       setError("Confirmation could not be verified. Refresh to check what was saved before trying again.");
+    } finally { saving.current = false; setLoading(false); }
+  }
+
+  async function setAttendanceStatus(shift: Shift, status: AttendanceStatus) {
+    if (saving.current || !window.confirm(`Set ${name(shift.staff_id)} · ${timeRange(shift.shift_start, shift.shift_end, true)} to ${attendanceStatuses[status]}? This can change the payroll estimate. No clock times will change.`)) return;
+    saving.current = true; setLoading(true); setNotice(""); setError("");
+    try {
+      const { data: account } = await supabase.auth.getSession();
+      if (!account.session?.access_token) throw new Error("Please sign in again.");
+      const response = await fetch("/api/manager/attendance-status", {
+        method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${account.session.access_token}` },
+        body: JSON.stringify({ id: shift.id, status, expected: { status: shift.shift_status ?? null, staff: shift.staff_id,
+          start: shift.shift_start, end: shift.shift_end, updated: shift.shift_status_updated_at ?? null } }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? "Could not save the status.");
+      setSelected(ids => ids.filter(id => id !== shift.id));
+      await load();
+      setNotice(`Shift status set to ${attendanceStatuses[status]}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save the status.");
+    } finally { saving.current = false; setLoading(false); }
+  }
+
+  function statusControl(shift: Shift, hasClock: boolean, canMarkWorked = false) {
+    const current = shift.shift_status ?? "SCHEDULED";
+    if (!Object.hasOwn(attendanceStatuses, current) || shift.parent_shift_id != null || shift.covered_by_staff_id != null) return null;
+    const options: AttendanceStatus[] = [
+      ...(current !== "SCHEDULED" ? ["SCHEDULED" as const] : []),
+      ...(canMarkWorked && current !== "WORKED" ? ["WORKED" as const] : []),
+      ...(!hasClock && current !== "ABSENT" ? ["ABSENT" as const] : []),
+      ...(!hasClock && current !== "CANCELLED" ? ["CANCELLED" as const] : []),
+    ];
+    if (!options.length) return null;
+    return <details className={styles.clockDetail}><summary>Shift status</summary>
+      <div className={styles.controls}>{options.map(status => <button type="button" key={status} disabled={loading}
+        onClick={() => void setAttendanceStatus(shift, status)}>{status === "SCHEDULED" ? "Restore Scheduled" : `Mark ${attendanceStatuses[status]}`}</button>)}</div>
+    </details>;
+  }
+
+  function possibleCovers(clock: Clock) {
+    if (!data?.manual || clock.device_tag === "MANUAL_CREATE") return [];
+    const time = clockReviewBounds(clock);
+    if (!Number.isFinite(time.start) || !Number.isFinite(time.end) || time.end <= time.start) return [];
+    const actualStart = new Date(time.start).toISOString(), actualEnd = new Date(time.end).toISOString();
+    if (data.shifts.some(shift => shift.staff_id === clock.staff_id &&
+      ["SCHEDULED", "WORKED", "COVERED"].includes(shift.shift_status ?? "SCHEDULED") &&
+      workRangesOverlap(actualStart, actualEnd, shift.shift_start, shift.shift_end)) ||
+      hasClockConflict({ staff_id: clock.staff_id, actual_start_at: actualStart, actual_end_at: actualEnd },
+      data.clocks.filter(item => item.id !== clock.id)) ||
+      data.manual.some(row => row.staff_id === clock.staff_id && workRangesOverlap(actualStart, actualEnd, row.actual_start_at, row.actual_end_at))) return [];
+    return data.shifts.flatMap(shift => {
+      const span = actualCoverWindow(clock, shift);
+      const cover = span && rosterShiftTimes(span.date, span.start, span.end);
+      if (!span || !cover) return [];
+      const children = data.shifts.filter(child => child.parent_shift_id === shift.id &&
+        ["SCHEDULED", "WORKED"].includes(child.shift_status ?? "SCHEDULED"));
+      if ((shift.shift_status === "COVERED" && !children.length) ||
+        children.some(child => workRangesOverlap(cover.startISO, cover.endISO, child.shift_start, child.shift_end)) ||
+        data.manual!.some(row => manualReplacesRoster(row, shift)) ||
+        data.clocks.some(item => {
+          const times = clockReviewBounds(item);
+          return item.shift_id === shift.id && !(times.start < times.end);
+        }) ||
+        hasClockConflict({ staff_id: shift.staff_id, actual_start_at: cover.startISO, actual_end_at: cover.endISO }, data.clocks)) return [];
+      return [{ shift, span }];
+    });
+  }
+
+  async function useActualCover(clock: Clock, target: { shift: Shift; span: NonNullable<ReturnType<typeof actualCoverWindow>> }) {
+    if (saving.current || edits[clock.id] || !window.confirm(
+      `Record ${name(clock.staff_id)} as cover for ${name(target.shift.staff_id)} on ${rosterDateLabel(target.span.date)}, ${target.span.start}–${target.span.end}? Only the overlapping time is covered. The original clock will not be changed.`)) return;
+    saving.current = true; setLoading(true); setNotice(""); setError("");
+    try {
+      const bounds = clockReviewBounds(clock);
+      await saveRosterShift({ ...target.span, staffId: clock.staff_id, coverShiftId: target.shift.id,
+        attendanceClock: { id: clock.id, start: bounds.start, end: bounds.end } });
+      await load();
+      setNotice("Actual cover saved. Device times were not changed.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not verify or save the cover.");
     } finally { saving.current = false; setLoading(false); }
   }
 
@@ -323,6 +413,8 @@ export default function ClockAdjustmentPage() {
                 {issue && <small>{issue}</small>}
                 {!shift.parent_shift_id && !shift.covered_by_staff_id && <button type="button" className={styles.clockTextButton} disabled={loading}
                   onClick={() => setManual({ date: melbourneDate(Date.parse(shift.shift_start)), shift })}>Different times</button>}
+                {statusControl(shift, !!issue && hasClockConflict({ staff_id: shift.staff_id, actual_start_at: shift.shift_start,
+                  actual_end_at: shift.shift_end }, data?.clocks ?? []))}
                 {rosterErrors[shift.id] && <small role="alert">{rosterErrors[shift.id]}</small>}
               </li>)}</ul>
               <button type="button" className={styles.primary} disabled={loading || !queued.length} onClick={() => void confirmRoster()}>
@@ -336,16 +428,28 @@ export default function ClockAdjustmentPage() {
             <h2>Attendance Records</h2>
             {!records.length && !manuals.length && <p>No attendance in this date range and employee filter.</p>}
             <ul className={styles.clockRows}>
-              {records.map(({ clock, shift }) => <li key={`clock-${clock.id}`} className={styles.clockRow} id={shift ? `shift-${shift.id}` : undefined}>
-                <div><strong>{name(clock.staff_id)}</strong><small>{timeRange(clock.adjusted_clock_in_at ?? clock.clock_in_at,
-                  clock.adjusted_clock_out_at ?? clock.clock_out_at, showDay)}</small>
-                  {!shift && <small>No roster match</small>}</div>
-                <details className={styles.clockDetail}>
-                  <summary>Adjust Clock</summary>
-                  <small>{clock.device_tag === "MANUAL_CREATE" ? "Legacy manual clock" : "Device clock"}: {showTime(clock.clock_in_at)} – {showTime(clock.clock_out_at)}</small>
-                  {shift && <small>Roster: {timeRange(shift.shift_start, shift.shift_end, true)}{shift.parent_shift_id ? " · Cover shift" : ""}</small>}
+              {records.map(({ clock, shift, hours }) => {
+                const flags = clockReviewAlerts(clock);
+                const covers = shift ? [] : possibleCovers(clock);
+                return <li key={`clock-${clock.id}`} className={styles.clockRow} id={shift ? `shift-${shift.id}` : undefined}>
+                <div className={styles.clockComparison}>
+                  <strong>{name(clock.staff_id)}{shift?.shift_status ? ` · ${attendanceStatuses[shift.shift_status as AttendanceStatus] ?? shift.shift_status}` : ""}</strong>
+                  <dl aria-label="Roster and clock comparison">
+                    <div><dt>Roster</dt><dd>{shift ? timeRange(shift.shift_start, shift.shift_end, showDay) : "No roster match"}</dd></div>
+                    <div><dt>{clock.device_tag === "MANUAL_CREATE" ? "Legacy manual clock" : "Device clock"}</dt>
+                      <dd>{timeRange(clock.clock_in_at, clock.clock_out_at, showDay)}</dd></div>
+                    {(clock.adjusted_clock_in_at || clock.adjusted_clock_out_at) && <div><dt>Adjusted</dt>
+                      <dd>{timeRange(clock.adjusted_clock_in_at ?? clock.clock_in_at, clock.adjusted_clock_out_at ?? clock.clock_out_at, showDay)}</dd></div>}
+                    <div><dt>Attendance hours</dt><dd>{hours.toFixed(2)}h</dd></div>
+                  </dl>
+                  {flags.length > 0 && <ul className={styles.clockFlags}>{flags.map(flag => <li key={flag}>{flag}</li>)}</ul>}
+                  {shift?.parent_shift_id && <small>Cover shift</small>}
                   {shift?.covered_by_staff_id && <small>Covered by {name(shift.covered_by_staff_id)}</small>}
                   {shift?.cover_note && <small>{shift.cover_note}</small>}
+                </div>
+                {shift && statusControl(shift, true, hours > 0 && !flags.includes("Check clock times"))}
+                <details className={styles.clockDetail}>
+                  <summary>Adjust Clock</summary>
                   <div className={styles.controls}>
                     <label>Adjusted in <input type="datetime-local" value={edits[clock.id]?.start ?? inputTime(clock.adjusted_clock_in_at ?? clock.clock_in_at)}
                       disabled={loading} onChange={e => setEdits(value => ({ ...value, [clock.id]: { ...value[clock.id], start: e.target.value } }))} /></label>
@@ -358,7 +462,17 @@ export default function ClockAdjustmentPage() {
                     {clock.adjusted_at && <button type="button" disabled={loading} onClick={() => saveAdjustment(clock, true)}>Clear Adjustment</button>}
                   </div>
                 </details>
-              </li>)}
+                {covers.length > 0 && <details className={`${styles.clockDetail} ${styles.clockCover}`}>
+                  <summary>Review possible cover</summary>
+                  <small>Pick the original shift only if this employee actually covered it. Otherwise leave the clock unrostered.</small>
+                  <ul className={styles.clockRows}>{covers.map(target => <li className={styles.clockRow} key={target.shift.id}>
+                    <span><strong>{name(target.shift.staff_id)}</strong><small>Overlap: {target.span.start}–{target.span.end}</small></span>
+                    <button type="button" className={styles.clockTextButton} disabled={loading || !!edits[clock.id]}
+                      aria-label={`Use as Cover for ${name(target.shift.staff_id)}`} onClick={() => void useActualCover(clock, target)}>Use as Cover</button>
+                  </li>)}</ul>
+                </details>}
+              </li>;
+              })}
               {manuals.map(row => {
                 const conflict = hasClockConflict(row, data?.clocks ?? []);
                 const paid = approved.find(item => item.row.id === row.id);
@@ -381,6 +495,14 @@ export default function ClockAdjustmentPage() {
             <button type="button" className={styles.clockTextButton} disabled={!ready || loading || data?.manual === null}
               onClick={() => setManual({ date: range.start })}>Add Work Record</button>
           </section>
+          {statusOnly.length > 0 && <section className={styles.panel} aria-label="Other roster statuses">
+            <h2>Other roster statuses</h2>
+            <ul className={styles.clockRows}>{statusOnly.map(shift => <li className={styles.clockRow} key={shift.id} id={`shift-${shift.id}`}>
+              <div><strong>{name(shift.staff_id)} · {attendanceStatuses[shift.shift_status as AttendanceStatus] ?? shift.shift_status}</strong>
+                <small>{timeRange(shift.shift_start, shift.shift_end, showDay)}</small></div>
+              {statusControl(shift, false)}
+            </li>)}</ul>
+          </section>}
           <section className={styles.panel} aria-label="Summary"><details className={styles.clockDetail}>
             <summary>Payroll estimate</summary>
             <p><strong>{includedHours.toFixed(2)}h</strong> in the estimate · <strong>{MONEY.format(pay)}</strong></p>

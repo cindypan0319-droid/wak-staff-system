@@ -18,6 +18,7 @@ const { staffingForDate } = await import("../lib/rosterStaffing.ts");
 const { manualPay, manualReplacesRoster, confirmedRosterReplaces } = await import("../lib/manualWork.ts");
 const { rosterAttendanceIssue, sameRosterAttendance, ROSTER_ATTENDANCE_NOTE } = await import("../lib/rosterAttendance.ts");
 const { reconcilePayrollAttendance } = await import("../lib/payrollAttendance.ts");
+const { actualCoverWindow, clockReviewAlerts } = await import("../lib/clockAttendanceReview.ts");
 const { devicePayrollRate } = await import("../lib/payrollDeviceRate.ts");
 
 test("three unrostered device clocks count automatically, including Friday versus Saturday in Melbourne", () => {
@@ -37,6 +38,26 @@ test("three unrostered device clocks count automatically, including Friday versu
 const clockFixture = { id: 1, staff_id: "a", clock_in_at: "2026-11-27T06:00:00Z", clock_out_at: "2026-11-27T10:00:00Z", shift_id: null };
 const shiftFixture = { id: 9, staff_id: "a", shift_start: "2026-11-27T06:00:00Z", shift_end: "2026-11-27T10:00:00Z", break_minutes: 15 };
 const checkClocks = (clocks, shifts = []) => reconcilePayrollAttendance(shifts, clocks, "2026-11-27", "2026-11-27", Date.parse("2026-12-05"));
+
+test("actual cover uses only the overlap and never invents a match for open or linked clocks", () => {
+  const now = Date.parse("2026-12-05");
+  const original = { ...shiftFixture, staff_id: "another-staff" };
+  const clock = { ...clockFixture, clock_in_at: "2026-11-27T05:00:00Z", clock_out_at: "2026-11-27T09:00:07Z" };
+  assert.deepEqual(actualCoverWindow(clock, original, now), { date: "2026-11-27", start: "17:00", end: "20:00" });
+  assert.equal(actualCoverWindow(clock, shiftFixture, now), null);
+  assert.equal(actualCoverWindow({ ...clock, shift_id: 10 }, original, now), null);
+  assert.equal(actualCoverWindow({ ...clock, clock_out_at: null }, original, now), null);
+  assert.equal(actualCoverWindow(clock, { ...original, shift_status: "CANCELLED" }, now), null);
+});
+
+test("clock adjustment restores midnight and >12 hour alerts, including raw times after a correction", () => {
+  const now = Date.parse("2026-12-05");
+  const overnight = { ...clockFixture, clock_in_at: "2026-11-27T04:00:00Z", clock_out_at: "2026-11-27T17:00:00Z",
+    adjusted_clock_out_at: "2026-11-27T10:00:00Z" };
+  assert.deepEqual(clockReviewAlerts(overnight, now), ["Crosses midnight", "Long shift · over 12 hours"]);
+  assert.deepEqual(clockReviewAlerts({ ...overnight, clock_out_at: "2026-11-27T16:00:00Z" }, now), ["Crosses midnight"]);
+  assert.deepEqual(clockReviewAlerts({ ...clockFixture, clock_out_at: null }, now), ["Missing clock-out"]);
+});
 
 test("clock-to-roster flags only differences beyond 15 minutes on each side and uses adjusted hours", () => {
   const atBoundary = { ...clockFixture, clock_in_at: "2026-11-27T05:45:00Z", clock_out_at: "2026-11-27T09:45:00Z" };

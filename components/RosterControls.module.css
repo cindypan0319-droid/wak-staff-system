@@ -76,6 +76,13 @@
 .clockDetail p { margin: 4px 0; }
 .clockTextButton { background: transparent; border: 0; font: inherit; font-size: .88rem; padding-inline: 3px; }
 .clockWarning { margin: 9px 0 0; color: #795013; }
+.clockComparison { flex: 1 1 100%; }
+.clockComparison dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 6px 14px; margin: 5px 0 0; }
+.clockComparison dt { font-size: .77rem; color: #46576d; }
+.clockComparison dd { margin: 0; color: #17243a; font-size: .9rem; }
+.clockFlags { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 0; padding: 0; list-style: none; }
+.clockFlags li { padding: 2px 6px; border-radius: 5px; background: #fff4e5; color: #78350f; font-size: .78rem; }
+.clockCover { flex-basis: 100%; }
 .attendance .primary:disabled, .clockTextButton:disabled { opacity: .5; cursor: default; }
 .clockTextButton:focus-visible, .clockDetail summary:focus-visible, .clockPick input:focus-visible { outline: 2px solid #1e5a9e; outline-offset: 2px; }
 .clockFilters select { min-height: 44px; border: 1px solid #c8d5e4; border-radius: 9px; color: #1e4b7d; background: white; font: inherit; }
