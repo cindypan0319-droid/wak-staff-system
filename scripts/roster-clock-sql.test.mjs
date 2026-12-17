@@ -98,8 +98,51 @@ test("actual PostgreSQL migration: permissions, versioned requirements and singl
     assert.equal(await count("wak_manual_work_records"), 3);
     await db.exec("RESET ROLE");
     await db.exec(await readFile("supabase/tests/20261201_roster_clock_postflight.sql", "utf8"));
+
+    // A genuine night cover directly follows the employee's already-approved day shift.
+    const coverStart = rosteredEnd, coverEnd = "2024-05-03T21:00:00+10";
+    await db.query(`INSERT INTO shifts VALUES
+      (41,$1,'MOOROOLBARK',$3,$4,0,'COVERED',NULL),
+      (42,$2,'MOOROOLBARK',$3,$4,0,'SCHEDULED',41),
+      (43,$1,'OTHER','2024-05-06T17:00:00+10','2024-05-06T21:00:00+10',0,'COVERED',NULL),
+      (44,$2,'MOOROOLBARK','2024-05-06T17:00:00+10','2024-05-06T21:00:00+10',0,'SCHEDULED',43)`,
+      [other, staff, coverStart, coverEnd]);
+    await assert.rejects(add(coverStart, coverEnd, 42), /MANUAL_SHIFT_MISMATCH/);
+    const migration = await sql("202612170001_manual_attendance_for_cover.sql");
+    const audit = await db.exec(migration);
+    assert.equal(audit.at(-1).rows[0].manual_cover_ready, true);
+    await db.exec(migration);
+    await assert.rejects(add(coverStart, coverEnd, 42, staff), /MANUAL_NOT_AUTHORIZED/);
+    await assert.rejects(add(coverStart, coverEnd, 41), /MANUAL_SHIFT_MISMATCH/);
+    await assert.rejects(add("2024-05-03T16:59:00+10", coverEnd, 42), /MANUAL_COVER_MISMATCH/);
+    await assert.rejects(add("2024-05-06T17:00:00+10", "2024-05-06T21:00:00+10", 44), /MANUAL_COVER_MISMATCH/);
+    await assert.rejects(add(coverStart, coverEnd), /MANUAL_ROSTER_OVERLAP/);
+    await db.query("UPDATE shifts SET shift_status='CANCELLED' WHERE id=42");
+    await assert.rejects(add(coverStart, coverEnd, 42), /MANUAL_SHIFT_MISMATCH/);
+    await db.query("UPDATE shifts SET shift_status='SCHEDULED' WHERE id=42");
+    const coverId = (await add(coverStart, coverEnd, 42)).rows[0].id;
+    assert.equal((await add(coverStart, coverEnd, 42)).rows[0].id, coverId);
+    await assert.rejects(add("2024-05-03T18:00:00+10", "2024-05-03T20:00:00+10", 42), /MANUAL_WORK_OVERLAP/);
+    const coverVersion = (await db.query("SELECT version_id FROM wak_manual_work_records WHERE id=$1", [coverId])).rows[0].version_id;
+    await db.query("INSERT INTO time_clock VALUES (11,$1,'2024-05-03T18:00:00+10','2024-05-03T20:00:00+10',NULL,NULL)", [staff]);
+    await assert.rejects(approve(coverId, coverVersion), /MANUAL_CLOCK_OVERLAP/);
+    await db.query("DELETE FROM time_clock WHERE id=11");
+    await approve(coverId, coverVersion);
+    await assert.rejects(approve(coverId, coverVersion), /MANUAL_VERSION_CONFLICT/);
+    assert.equal((await add(coverStart, coverEnd, 42)).rows[0].id, coverId);
+    const paid = await db.query(`SELECT count(*)::int AS records,
+      sum(extract(epoch FROM payable_end_at-payable_start_at)/3600)::float8 AS hours
+      FROM wak_manual_work_records WHERE matched_shift_id IN (40,42) AND status='READY'`);
+    assert.deepEqual(paid.rows[0], { records: 2, hours: 10 });
+    assert.equal(await count("shifts"), 5);
+    assert.equal(await count("time_clock"), 1);
+    const rollback = await db.exec(await readFile("supabase/rollbacks/202612170001_manual_attendance_for_cover_rollback.sql", "utf8"));
+    assert.equal(rollback.at(-1).rows[0].previous_manual_attendance_restored, true);
+    assert.equal((await db.query("SELECT status FROM wak_manual_work_records WHERE id=$1", [coverId])).rows[0].status, "READY");
+    await assert.rejects(add(coverStart, coverEnd, 42), /MANUAL_SHIFT_MISMATCH/);
+
     await db.exec(await readFile("supabase/rollbacks/202612010001_roster_staffing_manual_work_pause_writes.sql", "utf8"));
-    assert.equal(await count("wak_manual_work_records"), 3);
+    assert.equal(await count("wak_manual_work_records"), 4);
     assert.equal(await count("roster_staffing_changes"), 3);
     await db.exec("SET ROLE service_role");
     await assert.rejects(staffing(owner, "date", "2070-05-04", null, null), /permission denied/);

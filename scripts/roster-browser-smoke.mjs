@@ -559,8 +559,50 @@ try {
   const late = await pageFor(alex, 390, "/manager/clock-adjustment?date=" + overnightDate);
   await late.getByText("Crosses midnight", { exact: true }).waitFor();
   await late.getByText("Long shift · over 12 hours", { exact: true }).waitFor();
+
+  // One employee clocks a day shift then covers a non-overlapping night
+  // without clocking. The recorded cover replaces the roster estimate.
+  const manualCoverDay = "2026-11-26";
+  const dayShift = shift(250, alex, manualCoverDay, "10:30", "17:00");
+  const originalNight = shift(251, sam, manualCoverDay, "17:00", "21:00");
+  shifts.push(dayShift, originalNight);
+  clocks.push({ id: 250, shift_id: dayShift.id, staff_id: alex.id,
+    clock_in_at: dayShift.shift_start, clock_out_at: dayShift.shift_end });
+  const coverRequest = { date: manualCoverDay, staffId: alex.id, start: "17:00", end: "21:00", coverShiftId: originalNight.id };
+  assert.equal((await api(alex, "roster-shifts", { ...coverRequest, start: "16:59" })).status, 409);
+  const createCover = await api(alex, "roster-shifts", coverRequest);
+  assert.equal(createCover.status, 201, await createCover.text());
+  const nightChild = shifts.find(row => row.parent_shift_id === originalNight.id);
+  const clockAndRoster = JSON.stringify([clocks, shifts]);
+  const mobileCover = await pageFor(alex, 390, "/manager/clock-adjustment?date=" + manualCoverDay);
+  await button(mobileCover, "Record Cover Without Clock").click();
+  const coverDialog = mobileCover.getByRole("dialog", { name: "Record Cover Without Clock" });
+  assert.equal(await coverDialog.getByLabel("Employee").inputValue(), alex.id);
+  assert.equal(await coverDialog.getByLabel("Work date (Melbourne)").inputValue(), manualCoverDay);
+  await coverDialog.getByText("Alex (demo) · " + rosterDateLabel(manualCoverDay) + " · 17:00–21:00", { exact: true }).waitFor();
+  await shot(mobileCover, "11-mobile-record-cover");
+  await button(coverDialog, "Save for Review").click();
+  await mobileCover.reload();
+  await mobileCover.getByText("Needs review · not included in payroll", { exact: true }).waitFor();
+  const row = manualRows.find(item => item.matched_shift_id === nightChild.id);
+  const coverRecord = { action: "add", staffId: alex.id, date: manualCoverDay, start: "17:00", end: "21:00",
+    shiftId: nightChild.id, reason: row.reason_note };
+  const retryCover = await api(alex, "manual-work", coverRecord);
+  assert.equal((await retryCover.json()).id, row.id);
+  const pendingVersion = row.version_id;
+  mobileCover.once("dialog", dialog => dialog.accept());
+  await button(mobileCover, "Approve Work Record").click();
+  await mobileCover.getByText("Approved · 4.00h", { exact: true }).waitFor();
+  assert.equal((await api(alex, "manual-work", { action: "approve", id: row.id, version: pendingVersion })).status, 409);
+  assert.equal(manualRows.filter(item => item.matched_shift_id === nightChild.id).length, 1);
+  assert.equal(JSON.stringify([clocks, shifts]), clockAndRoster);
+  const coverPayroll = await pageFor(alex, 1366, `/owner/staff-summary?from=${manualCoverDay}&to=${manualCoverDay}`);
+  await coverPayroll.getByText(/^10.50h recorded work/).waitFor();
+  assert.equal(await coverPayroll.getByText("Rostered cover — no clock", { exact: true }).count(), 0);
+  await coverPayroll.reload();
+  await coverPayroll.getByText(/^10.50h recorded work/).waitFor();
   assert.deepEqual(errors, []);
-  console.log("Browser checks: roster, mobile, payroll review, batch attendance, shift-status conflict and history safeguards, actual cover, clock alerts, and no duplicate clocks or shifts.");
+  console.log("Browser checks: roster, mobile, payroll review, batch attendance, shift-status safeguards, clock and manual cover, refresh, and no duplicate attendance.");
 } finally {
   await browser?.close();
   server.kill();
