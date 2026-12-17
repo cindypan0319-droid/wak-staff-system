@@ -174,13 +174,18 @@ export default function ClockAdjustmentPage() {
       (filter === "all" || filter === shift.staff_id) && ["SCHEDULED", "WORKED"].includes(shift.shift_status ?? "SCHEDULED") &&
       !records.some(row => row.shift?.id === shift.id) && !manuals.some(row => row.matched_shift_id === shift.id);
   }) : [];
-  const missingRows = missing.map(shift => ({
-    shift,
-    issue: rosterAttendanceIssue(shift, !!data?.shifts.some(child => child.parent_shift_id === shift.id &&
-      !["CANCELLED", "ABSENT", "SICK"].includes(child.shift_status ?? ""))) ??
-      (hasClockConflict({ staff_id: shift.staff_id, actual_start_at: shift.shift_start, actual_end_at: shift.shift_end }, data?.clocks ?? [])
-        ? "A device clock overlaps this shift. Review it first." : null),
-  }));
+  const missingRows = missing.map(shift => {
+    const clockConflict = hasClockConflict({ staff_id: shift.staff_id, actual_start_at: shift.shift_start,
+      actual_end_at: shift.shift_end }, data?.clocks ?? []);
+    const cover = shift.parent_shift_id != null && shift.covered_by_staff_id == null;
+    const sameDay = melbourneDate(Date.parse(shift.shift_start)) === melbourneDate(Date.parse(shift.shift_end));
+    return { shift, cover, clockConflict, canRecordCover: cover && !clockConflict && sameDay,
+      issue: clockConflict ? "A device clock overlaps this shift. Review it first."
+        : cover && !sameDay ? "Review overnight work individually."
+        : rosterAttendanceIssue(shift, !!data?.shifts.some(child => child.parent_shift_id === shift.id &&
+          !["CANCELLED", "ABSENT", "SICK"].includes(child.shift_status ?? ""))),
+    };
+  });
   const queued = missingRows.filter(row => selected.includes(row.shift.id) && !row.issue).map(row => row.shift);
   const statusOnly = (ready ? data?.shifts ?? [] : []).filter(shift => {
     const date = melbourneDate(Date.parse(shift.shift_start));
@@ -402,7 +407,7 @@ export default function ClockAdjustmentPage() {
             <h2>Needs attention</h2>
             {missingRows.length > 0 && <>
               <p>Rostered, no clock. Select the shifts that were actually worked as rostered.</p>
-              <ul className={styles.clockRows}>{missingRows.map(({ shift, issue }) => <li key={shift.id} id={`shift-${shift.id}`} className={styles.clockRow}>
+              <ul className={styles.clockRows}>{missingRows.map(({ shift, issue, cover, canRecordCover, clockConflict }) => <li key={shift.id} id={`shift-${shift.id}`} className={styles.clockRow}>
                 <label className={styles.clockPick}>
                   <input type="checkbox" checked={selected.includes(shift.id)} disabled={loading || !!issue ||
                     (selected.length >= ROSTER_ATTENDANCE_BATCH_LIMIT && !selected.includes(shift.id))}
@@ -410,11 +415,12 @@ export default function ClockAdjustmentPage() {
                   <span><strong>{name(shift.staff_id)}</strong><small>{timeRange(shift.shift_start, shift.shift_end, showDay)}
                     {!!shift.break_minutes && ` · ${shift.break_minutes} min break`}</small></span>
                 </label>
-                {issue && <small>{issue}</small>}
+                {canRecordCover ? <small>Cover shift · No device clock</small> : issue && <small>{issue}</small>}
+                {canRecordCover && <button type="button" className={styles.clockTextButton} disabled={loading}
+                  onClick={() => setManual({ date: melbourneDate(Date.parse(shift.shift_start)), shift })}>Record Cover Without Clock</button>}
                 {!shift.parent_shift_id && !shift.covered_by_staff_id && <button type="button" className={styles.clockTextButton} disabled={loading}
                   onClick={() => setManual({ date: melbourneDate(Date.parse(shift.shift_start)), shift })}>Different times</button>}
-                {statusControl(shift, !!issue && hasClockConflict({ staff_id: shift.staff_id, actual_start_at: shift.shift_start,
-                  actual_end_at: shift.shift_end }, data?.clocks ?? []))}
+                {!cover && statusControl(shift, clockConflict)}
                 {rosterErrors[shift.id] && <small role="alert">{rosterErrors[shift.id]}</small>}
               </li>)}</ul>
               <button type="button" className={styles.primary} disabled={loading || !queued.length} onClick={() => void confirmRoster()}>
@@ -483,6 +489,8 @@ export default function ClockAdjustmentPage() {
                     row.status === "NEEDS_REVIEW" ? "Needs review · not included in payroll" : "Pay details unavailable"}</small></div>
                   <details className={styles.clockDetail}><summary>Details</summary>
                     <small>{row.reason_note === ROSTER_ATTENDANCE_NOTE ? "Confirmed as rostered — no device clock" : "Manual — no device clock"}</small>
+                    {data?.shifts.some(shift => shift.id === row.matched_shift_id && shift.parent_shift_id != null) &&
+                      <small>Linked to a cover shift</small>}
                     <small>Reason: {row.reason_note}</small>
                     <small>Entered by {name(row.created_by)} · {showTime(row.created_at)}</small>
                     {row.status === "READY" && row.reviewed_by && <small>Reviewed by {name(row.reviewed_by)} · {showTime(row.reviewed_at)}</small>}
@@ -514,7 +522,7 @@ export default function ClockAdjustmentPage() {
         staff={manual.shift ? [{ id: manual.shift.staff_id, name: name(manual.shift.staff_id) }] : staff}
         initialStaff={manual.shift?.staff_id ?? (staff.some(person => person.id === filter) ? filter : undefined)}
         shift={manual.shift ? { id: manual.shift.id, start: melbourneTime(Date.parse(manual.shift.shift_start)),
-          end: melbourneTime(Date.parse(manual.shift.shift_end)) } : undefined}
+          end: melbourneTime(Date.parse(manual.shift.shift_end)), cover: manual.shift.parent_shift_id != null } : undefined}
         onClose={() => setManual(undefined)} onSave={date => {
           setNotice("Manual work saved for review.");
           if (date < range.start || date > range.end) {
