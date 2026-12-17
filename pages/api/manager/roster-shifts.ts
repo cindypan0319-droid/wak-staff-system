@@ -5,6 +5,10 @@ import { checkRosterOverlap, isRosterDate, rosterShiftTimes } from "../../../lib
 import { readRosterRows } from "../../../lib/rosterRows";
 import { rosterRateColumn } from "../../../lib/rosterCreateRate";
 import { rosterConflicts } from "../../../lib/server/rosterConflicts";
+import { actualCoverWindow, clockReviewBounds, reviewClockFields } from "../../../lib/clockAttendanceReview";
+import { devicePayrollRate } from "../../../lib/payrollDeviceRate";
+import { hasClockConflict } from "../../../lib/manualWork";
+import { readReviewClocks, readReviewLeave, readReviewManual } from "../../../lib/server/attendanceReviewEvidence";
 
 const store = "MOOROOLBARK"; // The existing WAK roster is explicitly scoped to this store.
 const pending = new Set<string>();
@@ -20,7 +24,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   if (access.role !== "MANAGER" && access.role !== "OWNER") {
     return res.status(403).json({ error: "Manager or Owner access is required." });
   }
-  const { date, start, end, staffId, coverShiftId, shiftId, expected, confirmation } = req.body ?? {};
+  const { date, start, end, staffId, coverShiftId, shiftId, expected, confirmation, attendanceClock } = req.body ?? {};
   if (!isRosterDate(date) || typeof start !== "string" || typeof end !== "string" ||
     typeof staffId !== "string" || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(staffId) ||
     (editing && (!Number.isSafeInteger(shiftId) || shiftId <= 0 || !expected ||
@@ -31,6 +35,11 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
   if (!range) return res.status(400).json({ error: "Use different start and end times. Ambiguous daylight-saving times are not accepted." });
   if (coverShiftId !== undefined && (!Number.isSafeInteger(coverShiftId) || coverShiftId <= 0)) {
     return res.status(400).json({ error: "Invalid parent shift." });
+  }
+  if (attendanceClock !== undefined && (editing || !coverShiftId || !attendanceClock ||
+    !Number.isSafeInteger(attendanceClock.id) || attendanceClock.id < 1 ||
+    !Number.isFinite(attendanceClock.start) || !Number.isFinite(attendanceClock.end))) {
+    return res.status(400).json({ error: "A valid clock is required for actual cover." });
   }
   const locks = [`${store}:${staffId.toLowerCase()}`,
     ...(coverShiftId || editing ? [`${store}:shift:${coverShiftId ?? shiftId}`] : [])];
@@ -50,6 +59,44 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
       !["SCHEDULED", "COVERED"].includes(parent.shift_status ?? "SCHEDULED") ||
       Date.parse(range.startISO) < Date.parse(parent.shift_start) || Date.parse(range.endISO) > Date.parse(parent.shift_end))) {
       return res.status(409).json({ error: "A cover must use a different employee and stay within the original shift." });
+    }
+    if (parent && attendanceClock) {
+      const evidence = await serverSupabaseAdmin.from("time_clock").select(`${reviewClockFields},device_tag`)
+        .eq("id", attendanceClock.id).eq("staff_id", staffId).maybeSingle();
+      if (evidence.error) return res.status(503).json({ error: "The device clock could not be verified." });
+      const clock = evidence.data;
+      const actual = clock && clockReviewBounds(clock);
+      const overlap = clock && actualCoverWindow(clock, parent);
+      if (!clock || !actual || clock.device_tag === "MANUAL_CREATE" || actual.start !== attendanceClock.start ||
+        actual.end !== attendanceClock.end || !overlap || overlap.date !== date || overlap.start !== start || overlap.end !== end) {
+        return res.status(409).json({ error: "The clock or original shift changed. Refresh and review the actual cover." });
+      }
+      if (!duplicate) {
+        if (parent.shift_status === "COVERED" && !rows.some(row => row.parent_shift_id === parent.id &&
+          ["SCHEDULED", "WORKED"].includes(row.shift_status ?? "SCHEDULED"))) {
+          return res.status(409).json({ error: "This shift is marked covered without a verifiable cover record. Review it in Roster." });
+        }
+        const clockStart = new Date(actual.start).toISOString(), clockEnd = new Date(actual.end).toISOString();
+        const [originalClocks, coverClocks, originalManual, coverManual, reviewedClock, originalLeave, coverLeave] = await Promise.all([
+          readReviewClocks(parent.staff_id, range.startISO, range.endISO, parent.id),
+          readReviewClocks(staffId, clockStart, clockEnd),
+          readReviewManual(store, parent.staff_id, range.startISO, range.endISO, parent.id),
+          readReviewManual(store, staffId, clockStart, clockEnd, parent.id),
+          serverSupabaseAdmin.from("work_periods").select("id").eq("time_clock_id", clock.id).eq("status", "READY").limit(1),
+          readReviewLeave(store, parent.staff_id, range.startISO, range.endISO),
+          readReviewLeave(store, staffId, clockStart, clockEnd),
+        ]);
+        if (reviewedClock.error) return res.status(503).json({ error: "Clock review history could not be verified." });
+        if (originalManual || coverManual || reviewedClock.data?.length || originalLeave || coverLeave ||
+          originalClocks.some(item => {
+            const times = clockReviewBounds(item);
+            return item.shift_id === parent.id && !(times.start < times.end);
+          }) ||
+          hasClockConflict({ staff_id: parent.staff_id, actual_start_at: range.startISO, actual_end_at: range.endISO }, originalClocks) ||
+          hasClockConflict({ staff_id: staffId, actual_start_at: clockStart, actual_end_at: clockEnd }, coverClocks.filter(item => item.id !== clock.id))) {
+          return res.status(409).json({ error: "Another clock, leave, manual record or reviewed attendance conflicts with this cover." });
+        }
+      }
     }
     if (duplicate && (!parent || parent.shift_status === "COVERED")) return res.status(200).json({ duplicate: true });
     if (existing.overlap && !duplicate) return res.status(409).json({ error: "This employee already has an overlapping shift." });
@@ -100,14 +147,18 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse)
     }
     const [profile, rate] = await Promise.all([
       db.from("profiles").select("is_active").eq("id", staffId).maybeSingle(),
-      db.from("staff_pay_rates").select("weekday_rate,saturday_rate,sunday_rate,holiday_rate")
+      db.from("staff_pay_rates").select("staff_id,weekday_rate,saturday_rate,sunday_rate,holiday_rate,updated_at")
         .eq("staff_id", staffId).eq("store_id", store).maybeSingle(),
     ]);
     if (profile.error || rate.error) return res.status(503).json({ error: "Staff or store information could not be verified." });
     if ((!profile.data?.is_active && original?.staff_id !== staffId) || !rate.data) {
       return res.status(400).json({ error: "The employee is inactive or has no pay settings at this store." });
     }
-    const hourlyRate = Number(rate.data[rosterRateColumn(date, "roster")] ?? 0);
+    const historical = attendanceClock ? devicePayrollRate(date, attendanceClock.start, [rate.data]) : null;
+    if (historical && historical.rate == null && !duplicate) {
+      return res.status(409).json({ error: "The historical pay rate could not be verified. Clock hours were not changed; check the cover individually." });
+    }
+    const hourlyRate = historical?.rate ?? Number(rate.data[rosterRateColumn(date, "roster")] ?? 0);
     if (original) {
       const result = await db.from("shifts").update({
         staff_id: staffId, shift_start: range.startISO, shift_end: range.endISO,
