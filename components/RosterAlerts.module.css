@@ -1,0 +1,18 @@
+.box { color: #111827; background: #f7f9fc; border: 1px solid #dae3ee; border-radius: 14px; padding: 12px 14px; margin: 12px 0; font: 15px/1.5 system-ui,sans-serif; overflow-wrap: anywhere; }
+.row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.box button, .box summary { cursor: pointer; font: inherit; color: #1e5a9e; font-weight: 650; }
+.box button { border: 1px solid #d4dfeb; background: white; border-radius: 10px; min-height: 42px; padding: 8px 12px; }
+.box .primary { background: #1e5a9e; color: white; border-color: #1e5a9e; }
+.box button:disabled { opacity: .55; cursor: default; }
+.box summary { padding: 6px 0; }
+.box p { margin: 8px 0; }
+.box small { color: #516379; font-size: 13px; }
+.box .error { color: #9e2a24; }
+.pill { display: inline-block; border-radius: 40px; padding: 2px 9px; margin-left: 6px; font-size: 13px; background: #b32629; color: white; }
+.item { border-top: 1px solid #dfe6ef; padding: 10px 0; display: grid; gap: 3px; text-decoration: none; color: inherit; }
+.item strong { font-weight: 650; }
+.item:hover { color: #1e5a9e; }
+.box .read { color: #187149; }
+.box .pending { color: #97430b; }
+.scroll { max-height: 46vh; overflow-y: auto; }
+.box a:focus-visible, .box button:focus-visible { outline: 3px solid #88bce8; outline-offset: 2px; }

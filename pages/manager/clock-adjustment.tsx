@@ -8,6 +8,7 @@ import { changeManualWork, hasClockConflict, loadManualWork, manualPay, manualRe
 import { rosterAttendanceIssue, ROSTER_ATTENDANCE_BATCH_LIMIT, ROSTER_ATTENDANCE_NOTE, type RosterAttendanceResult } from "../../lib/rosterAttendance";
 import { actualCoverWindow, attendanceStatuses, clockReviewAlerts, clockReviewBounds, type AttendanceStatus } from "../../lib/clockAttendanceReview";
 import { saveRosterShift } from "../../lib/saveRosterShift";
+import { sendQueuedAlerts } from "../../lib/rosterAlerts";
 import ManualWorkDialog from "../../components/ManualWorkDialog";
 import styles from "../../components/RosterControls.module.css";
 
@@ -278,6 +279,7 @@ export default function ClockAdjustmentPage() {
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error ?? "Could not save the status.");
+      if (status === "CANCELLED" || shift.shift_status === "CANCELLED") void sendQueuedAlerts();
       setSelected(ids => ids.filter(id => id !== shift.id));
       await load();
       setNotice(`Shift status set to ${attendanceStatuses[status]}.`);
