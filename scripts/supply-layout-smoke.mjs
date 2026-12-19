@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
 import exceljs from "exceljs";
@@ -12,7 +12,7 @@ import { draftItem, go, openDetails, product } from "./supply-test-ui.mjs";
 const app = "http://127.0.0.1:4262";
 const backend = "http://127.0.0.1:4263";
 const store = "MOOROOLBARK";
-const siteIp = (await readFile("lib/server/storeAccess.ts", "utf8")).match(/ALLOWED_STORE_IPS\s*=\s*\["([\d.]+)"/)[1];
+const siteIp = "192.0.2.12";
 const actors = Object.fromEntries(["OWNER", "MANAGER", "STAFF"].map((role, index) => {
   const id = "00000000-0000-4000-8000-00000000000" + (index + 1);
   const token = "fixture-" + role.toLowerCase();
@@ -61,6 +61,7 @@ const fixture = createServer(async (request, response) => {
   if (request.method === "OPTIONS") return response.writeHead(204).end();
   const actor = actors[request.headers.authorization?.replace(/^Bearer /, "")];
   if (url.pathname === "/auth/v1/user") return actor ? reply(200, actor.user) : reply(401, { message: "Invalid fixture account" });
+  if (url.pathname === "/rest/v1/wak_store_network_changes") return reply(200, [{ id: 1, store_id: store, ip: siteIp }]);
   if (url.pathname === "/rest/v1/profiles") {
     const id = url.searchParams.get("id")?.slice(3);
     const profile = Object.values(actors).find(record => record.profile.id === id)?.profile;
@@ -242,15 +243,21 @@ try {
   await drawer.getByText("购买：CTN（箱）", { exact: true }).first().waitFor();
   await button(drawer, "查看草稿商品照片：炸鱼片").waitFor();
   await shot(manager, "手机草稿");
-  await manager.clock.setFixedTime(new Date("2026-12-03T13:00:00Z"));
+  // The server also validates delivery dates. Use a future Tuesday for this
+  // on-site Manager save rather than an expired fixed calendar fixture.
+  const today = new Date();
+  const friday = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 3));
+  friday.setUTCDate(3 + (5 - friday.getUTCDay() + 7) % 7);
+  const day = offset => new Date(friday.getTime() + offset * 86400000).toISOString().slice(0,10);
+  await manager.clock.setFixedTime(new Date(friday.getTime() - 10 * 3600000));
   await button(drawer, "选择希望送货日期").click();
   const calendar = manager.getByRole("dialog", { name: "选择希望送货日期" });
-  assert.equal(await calendar.getByRole("button", { name: /^2026-12-03.*已过去/ }).isDisabled(), true);
-  assert.equal(await calendar.getByRole("button", { name: /^2026-12-04.*已过截单/ }).isDisabled(), true);
-  assert.equal(await calendar.getByRole("button", { name: /^2026-12-05.*不送货/ }).isDisabled(), true);
+  assert.equal(await calendar.getByRole("button", { name: new RegExp("^" + day(-1) + ".*已过去") }).isDisabled(), true);
+  assert.equal(await calendar.getByRole("button", { name: new RegExp("^" + day(0) + ".*已过截单") }).isDisabled(), true);
+  assert.equal(await calendar.getByRole("button", { name: new RegExp("^" + day(1) + ".*不送货") }).isDisabled(), true);
   await shot(manager, "送货日历");
-  await calendar.getByRole("button", { name: /^2026-12-08/ }).click();
-  await drawer.getByRole("button", { name: /希望送货日期：2026-12-08 · 星期二/ }).waitFor();
+  await calendar.getByRole("button", { name: new RegExp("^" + day(4)) }).click();
+  await drawer.getByRole("button", { name: "希望送货日期：" + day(4) + " · 星期二" }).waitFor();
   await drawer.getByRole("button", { name: "备注", exact: true }).first().click();
   assert.equal(await drawer.locator('input[aria-label^="草稿备注："]').count(), 1);
   await drawer.getByRole("button", { name: "备注", exact: true }).first().click();

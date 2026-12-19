@@ -4,14 +4,14 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { chromium } from "playwright";
 import { clockDates, melbourneDate, rosterDateLabel, rosterShiftTimes } from "../lib/rosterCalendar.ts";
 
 const app = "http://127.0.0.1:4272", backend = "http://127.0.0.1:4273";
 const date = "2026-11-20", store = "MOOROOLBARK";
-const siteIp = (await readFile("lib/server/storeAccess.ts", "utf8")).match(/ALLOWED_STORE_IPS\s*=\s*\["([\d.]+)"/)[1];
+const siteIp = "192.0.2.12";
 const actors = ["OWNER", "MANAGER", "STAFF"].map((role, n) => {
   const id = "00000000-0000-4000-8000-00000000000" + (n + 1);
   const token = "fixture-" + role.toLowerCase();
@@ -154,6 +154,7 @@ const fixture = createServer(async (req, res) => {
     return reply(200, req.headers.accept?.includes("vnd.pgrst.object") ? selected[0] : selected);
   }
   let list = table === "profiles" ? actors
+    : table === "wak_store_network_changes" ? [{ id: 1, store_id: store, ip: siteIp }]
     : table === "staff_pay_rates" ? actors.filter(actor => !unavailableWithoutRateIds.has(actor.id))
       .map(actor => ({ staff_id: actor.id, store_id: store, ...rate, updated_at: ratesUpdatedAt }))
     : table === "shifts" ? shifts : table === "time_clock" ? clocks

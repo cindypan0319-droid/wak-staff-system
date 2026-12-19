@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { supabase } from "../../lib/supabaseClient";
+import { storeNetwork, storeTime } from "../../lib/storeNetworkClient";
 
 type Role = "OWNER" | "MANAGER" | "STAFF" | "INACTIVE" | "ANON" | string;
 
@@ -166,6 +167,42 @@ function SectionBlock({
   );
 }
 
+function NetworkNotice({ refused, retry }: { refused: boolean; retry: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [ticket, setTicket] = useState<{ code: string; expiresAt: string } | null>(null);
+  const [error, setError] = useState("");
+  async function requestCode() {
+    setBusy(true);
+    setError("");
+    setTicket(null);
+    try {
+      setTicket(await storeNetwork({ action: "request" }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not get a code. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div style={{ marginBottom: 14, padding: 14, background: "#F2F7FC", borderRadius: 12, lineHeight: 1.5 }}>
+      <strong>{refused ? "Time Clock and Daily Entry need the store network" : "Could not verify store access"}</strong>
+      <div style={{ margin: "6px 0 12px" }}>
+        {refused ? "At work? Connect to the store Wi-Fi or wired network. If it changed, get a code and share it privately with the owner."
+          : "Check your connection and try again. If the problem continues, sign in again."}
+      </div>
+      {ticket && <div role="status" style={{ marginBottom: 12 }}>
+        <strong style={{ display: "block", fontSize: 24, letterSpacing: 3 }}>{ticket.code}</strong>
+        Valid until {storeTime(ticket.expiresAt)} Melbourne. After owner approval, check again.
+      </div>}
+      {error && <p role="alert" style={{ color: "#A32929" }}>{error}</p>}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+        {actionButton("Check again", retry, { primary: true, disabled: busy })}
+        {refused && actionButton(busy ? "Getting code…" : "Get store code", requestCode, { disabled: busy })}
+      </div>
+    </div>
+  );
+}
+
 export default function StaffHomePage() {
   const [loading, setLoading] = useState(true);
   const [role, setRole] = useState<Role>("ANON");
@@ -173,7 +210,9 @@ export default function StaffHomePage() {
   const [profile, setProfile] = useState<ProfileRow | null>(null);
   const [msg, setMsg] = useState("");
   const [authError, setAuthError] = useState("");
-  const [isStoreDevice, setIsStoreDevice] = useState(false);
+  const [network, setNetwork] = useState<"checking" | "allowed" | "refused" | "error">("checking");
+  const [attempt, setAttempt] = useState(0);
+  const isStoreDevice = network === "allowed";
 
   const isOwner = useMemo(() => role === "OWNER", [role]);
   const isManager = useMemo(() => role === "MANAGER", [role]);
@@ -246,28 +285,28 @@ export default function StaffHomePage() {
   }
 
   useEffect(() => {
+    let current = true;
     async function checkStoreAccess() {
       try {
         const { data: sessionData, error } = await supabase.auth.getSession();
         if (error) throw error;
         const token = sessionData.session?.access_token;
-        if (!token) {
-          setIsStoreDevice(false);
-          return;
-        }
+        if (!token) throw new Error("Sign in required.");
         const res = await fetch("/api/check-store-access", {
           headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
         });
         const accessData = await res.json();
-        setIsStoreDevice(!!accessData.allowed);
-      } catch (error) {
-        console.log("check store access error:", error);
-        setIsStoreDevice(false);
+        if (current) setNetwork(res.ok && accessData.allowed ? "allowed"
+          : accessData.reason === "STORE_NETWORK_REQUIRED" ? "refused" : "error");
+      } catch {
+        if (current) setNetwork("error");
       }
     }
 
     checkStoreAccess();
-  }, []);
+    return () => { current = false; };
+  }, [attempt]);
 
   useEffect(() => {
     loadMe();
@@ -424,6 +463,13 @@ export default function StaffHomePage() {
         </div>
 
         <SectionBlock title="My Tools" desc="Daily staff tools and personal records">
+          {network === "checking" && <p role="status">Checking store access…</p>}
+          {(network === "refused" || network === "error") && (
+            <NetworkNotice refused={network === "refused"} retry={() => {
+              setNetwork("checking");
+              setAttempt(n => n + 1);
+            }} />
+          )}
           <div
             style={{
               display: "grid",
@@ -507,6 +553,12 @@ export default function StaffHomePage() {
                 gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
               }}
             >
+              <CardButton
+                title="Store Network"
+                desc="Review and approve a new store connection"
+                href="/owner/store-network"
+              />
+
               <CardButton
                 title="Daily Entry Log"
                 desc="Sheet-style daily entry table"
