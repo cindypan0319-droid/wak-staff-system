@@ -1,7 +1,6 @@
 import type { NextApiRequest } from "next";
 import { createClient } from "@supabase/supabase-js";
-
-const ALLOWED_STORE_IPS = ["144.139.237.2"];
+import { isIP } from "node:net";
 
 export type StoreAccessRole = "STAFF" | "MANAGER" | "OWNER";
 export type StoreAccessMode = "OWNER_REMOTE" | "STORE_NETWORK" | "DENIED";
@@ -13,6 +12,7 @@ export type StoreAccessDeniedReason =
   | "PROFILE_READ_ERROR"
   | "ROLE_NOT_ALLOWED"
   | "STORE_NETWORK_REQUIRED"
+  | "STORE_NETWORK_UNAVAILABLE"
   | "SERVER_ERROR";
 
 type StoreAccessAllowed = {
@@ -26,6 +26,8 @@ type StoreAccessAllowed = {
 
 type StoreAccessDenied = {
   allowed: false;
+  // Only present for an active user denied solely by the network check.
+  actorId?: string;
   status: 401 | 403 | 500 | 503;
   role: StoreAccessRole | null;
   accessMode: "DENIED";
@@ -46,30 +48,47 @@ export const serverSupabaseAdmin = createClient(
   }
 );
 
+function singleIp(value: unknown) {
+  if (typeof value !== "string" || value.includes("%")) return "";
+  const ip = value.trim();
+  if (isIP(ip) === 4) return ip;
+  if (isIP(ip) !== 6) return "";
+  return new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+}
+
 export function getClientIp(req: NextApiRequest) {
-  const xForwardedFor = req.headers["x-forwarded-for"];
-
-  if (typeof xForwardedFor === "string" && xForwardedFor.length > 0) {
-    return xForwardedFor.split(",")[0].trim();
+  // Vercel supplies the client address. Never select a client-provided
+  // entry from a chain or take an address from the submitted form.
+  if (process.env.VERCEL === "1") {
+    return singleIp(req.headers["x-vercel-forwarded-for"] ?? req.headers["x-forwarded-for"]);
   }
-
-  if (Array.isArray(xForwardedFor) && xForwardedFor.length > 0) {
-    return xForwardedFor[0].split(",")[0].trim();
-  }
-
-  const realIp = req.headers["x-real-ip"];
-  if (typeof realIp === "string" && realIp.length > 0) {
-    return realIp.trim();
-  }
-
-  return req.socket.remoteAddress || "";
+  const peer = req.socket.remoteAddress;
+  const local = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
+  return singleIp(local ? req.headers["x-forwarded-for"] ?? peer : peer);
 }
 
-export function isStoreNetworkIp(ip: string) {
-  return ALLOWED_STORE_IPS.includes(ip);
+export async function readStoreNetworks(limit: 1 | 10) {
+  const { data, error } = await serverSupabaseAdmin.from("wak_store_network_changes")
+    .select("id,ip,changed_at,approved_name")
+    .eq("store_id", "MOOROOLBARK").order("id", { ascending: false }).limit(limit);
+  if (error || !data?.length || !singleIp(data[0].ip)) return null;
+  return data.map(row => ({ ...row, ip: singleIp(row.ip) }));
 }
 
-export async function authorizeStoreRequest(req: NextApiRequest): Promise<StoreAccessDecision> {
+export async function isStoreNetworkIp(ip: string): Promise<boolean | null> {
+  if (!ip) return null;
+  try {
+    const rows = await readStoreNetworks(1);
+    return rows ? rows[0].ip === ip : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function authorizeStoreRequest(
+  req: NextApiRequest,
+  { requireCurrentLogin = false } = {}
+): Promise<StoreAccessDecision> {
   const ip = getClientIp(req);
   const authHeader = req.headers.authorization || "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
@@ -100,9 +119,9 @@ export async function authorizeStoreRequest(req: NextApiRequest): Promise<StoreA
 
     const { data: profile, error: profileError } = await serverSupabaseAdmin
       .from("profiles")
-      .select("role,is_active")
+      .select(requireCurrentLogin ? "role,is_active,single_login_token" : "role,is_active")
       .eq("id", userData.user.id)
-      .maybeSingle();
+      .maybeSingle<{ role: string; is_active: boolean; single_login_token?: string | null }>();
 
     if (profileError) {
       return {
@@ -137,6 +156,11 @@ export async function authorizeStoreRequest(req: NextApiRequest): Promise<StoreA
       };
     }
 
+    if (requireCurrentLogin && (!profile.single_login_token ||
+        profile.single_login_token !== req.headers["x-wak-login"])) {
+      return { allowed: false, status: 401, role: null, accessMode: "DENIED", reason: "AUTH_INVALID", ip };
+    }
+
     const role = profile.role;
     if (role !== "STAFF" && role !== "MANAGER" && role !== "OWNER") {
       return {
@@ -160,9 +184,17 @@ export async function authorizeStoreRequest(req: NextApiRequest): Promise<StoreA
       };
     }
 
-    if (!isStoreNetworkIp(ip)) {
+    const approved = await isStoreNetworkIp(ip);
+    if (approved === null) {
+      return {
+        allowed: false, status: 503, role, accessMode: "DENIED",
+        reason: "STORE_NETWORK_UNAVAILABLE", ip,
+      };
+    }
+    if (!approved) {
       return {
         allowed: false,
+        actorId: userData.user.id,
         status: 403,
         role,
         accessMode: "DENIED",

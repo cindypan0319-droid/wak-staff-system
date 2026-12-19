@@ -53,33 +53,6 @@ export default function StaffClockPage() {
   const canOperateClock = canUseClock && isStoreDevice;
 
   useEffect(() => {
-    async function checkStoreAccess() {
-      try {
-        const { data: sessionData, error } = await supabase.auth.getSession();
-        if (error) throw error;
-        const token = sessionData.session?.access_token;
-        if (!token) {
-          window.location.href = "/staff/home";
-          return;
-        }
-        const res = await fetch("/api/check-store-access", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const accessData = await res.json();
-
-        if (!accessData.allowed) {
-          window.location.href = "/staff/home";
-        }
-      } catch (error) {
-        console.log("check store access error:", error);
-        window.location.href = "/staff/home";
-      }
-    }
-
-    checkStoreAccess();
-  }, []);
-
-  useEffect(() => {
     let active = true;
     let authEpoch = 0;
     let checkRunning = false;
@@ -187,31 +160,34 @@ export default function StaffClockPage() {
   }, [authRetryKey]);
 
   useEffect(() => {
+    let current = true;
     async function checkStoreAccess() {
       setStoreAccessLoading(true);
+      let allowed = false;
       try {
         const { data: sessionData, error: sessionError } =
           await supabase.auth.getSession();
         if (sessionError) throw sessionError;
         const token = sessionData.session?.access_token;
-        if (!token) {
-          setIsStoreDevice(false);
-          return;
-        }
+        if (!token) return;
         const res = await fetch("/api/check-store-access", {
           headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
         });
-        const accessData = await res.json();
-        setIsStoreDevice(!!accessData.allowed);
-      } catch (error) {
-        console.log("check store access error:", error);
-        setIsStoreDevice(false);
+        allowed = res.ok && (await res.json()).allowed === true;
+      } catch {
+        allowed = false;
       } finally {
-        setStoreAccessLoading(false);
+        if (current) {
+          setIsStoreDevice(allowed);
+          setStoreAccessLoading(false);
+          if (!allowed) window.location.href = "/staff/home";
+        }
       }
     }
 
     checkStoreAccess();
+    return () => { current = false; };
   }, []);
 
   async function refresh(options?: { clearMessage?: boolean }) {

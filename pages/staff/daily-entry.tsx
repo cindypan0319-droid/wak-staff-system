@@ -833,6 +833,22 @@ export default function DailyEntryPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [date]);
 
+  // A previously opened page may still show the old network as approved.
+  // Keep the draft intact if the store connection changed before saving.
+  async function stillHasStoreAccess() {
+    if (!isStoreDevice) return false;
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (!data.session?.access_token) return false;
+      const res = await fetch("/api/check-store-access", {
+        headers: { Authorization: `Bearer ${data.session.access_token}` }, cache: "no-store",
+      });
+      return res.ok && (await res.json()).allowed === true;
+    } catch {
+      return false;
+    }
+  }
+
   async function saveMorning() {
     if (morningSavingRef.current) return true;
 
@@ -852,8 +868,8 @@ export default function DailyEntryPage() {
         return false;
       }
 
-      if (!isStoreDevice) {
-        const text = "❌ Daily entry can only be saved on the store device / store network.";
+      if (!(await stillHasStoreAccess())) {
+        const text = "Could not verify store access. Check the store network and retry. Your entries are still here.";
         setMsg(text);
         setMorningSaveState("error");
         setMorningSaveError(text);
@@ -956,8 +972,8 @@ export default function DailyEntryPage() {
         return false;
       }
 
-      if (!isStoreDevice) {
-        const text = "❌ Daily entry can only be saved on the store device / store network.";
+      if (!(await stillHasStoreAccess())) {
+        const text = "Could not verify store access. Check the store network and retry. Your entries are still here.";
         setMsg(text);
         setClosingSaveState("error");
         setClosingSaveError(text);
