@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { supabase } from "../lib/supabaseClient";
+import { noticeId, noticeUrl, pendingRosterNotice } from "../lib/rosterAlerts";
 
 const SINGLE_LOGIN_STORAGE_KEY = "wak_single_login_token";
 
@@ -55,7 +56,9 @@ export default function AdminLoginPage() {
 
       localStorage.setItem(SINGLE_LOGIN_STORAGE_KEY, singleLoginToken);
 
-      window.location.href = "/manager";
+      const pending = sessionStorage.getItem(pendingRosterNotice);
+      sessionStorage.removeItem(pendingRosterNotice);
+      window.location.href = noticeId(pending) ? noticeUrl(pending) : "/manager";
     } finally {
       setLoading(false);
     }

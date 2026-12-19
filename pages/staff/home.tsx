@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { supabase } from "../../lib/supabaseClient";
 import { storeNetwork, storeTime } from "../../lib/storeNetworkClient";
+import { StaffRosterAlerts } from "../../components/RosterAlerts";
 
 type Role = "OWNER" | "MANAGER" | "STAFF" | "INACTIVE" | "ANON" | string;
 
@@ -463,6 +464,7 @@ export default function StaffHomePage() {
         </div>
 
         <SectionBlock title="My Tools" desc="Daily staff tools and personal records">
+          <StaffRosterAlerts />
           {network === "checking" && <p role="status">Checking store access…</p>}
           {(network === "refused" || network === "error") && (
             <NetworkNotice refused={network === "refused"} retry={() => {

@@ -85,10 +85,12 @@ export async function isStoreNetworkIp(ip: string): Promise<boolean | null> {
   }
 }
 
-export async function authorizeStoreRequest(
+// Personal resources such as My Roster require identity, not presence at the store.
+// Never use this check alone for a store-restricted operation.
+export async function authenticateWakUser(
   req: NextApiRequest,
   { requireCurrentLogin = false } = {}
-): Promise<StoreAccessDecision> {
+): Promise<StoreAccessDenied | { allowed: true; actorId: string; role: StoreAccessRole; ip: string }> {
   const ip = getClientIp(req);
   const authHeader = req.headers.authorization || "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
@@ -173,11 +175,25 @@ export async function authorizeStoreRequest(
       };
     }
 
+    return { allowed: true, actorId: userData.user.id, role, ip };
+  } catch {
+    return { allowed: false, status: 500, role: null, accessMode: "DENIED", reason: "SERVER_ERROR", ip };
+  }
+}
+
+export async function authorizeStoreRequest(
+  req: NextApiRequest,
+  options: { requireCurrentLogin?: boolean } = {}
+): Promise<StoreAccessDecision> {
+  const identity = await authenticateWakUser(req, options);
+  if (!identity.allowed) return identity;
+  const { actorId, role, ip } = identity;
+  try {
     if (role === "OWNER") {
       return {
         allowed: true,
         status: 200,
-        actorId: userData.user.id,
+        actorId,
         role,
         accessMode: "OWNER_REMOTE",
         ip,
@@ -194,7 +210,7 @@ export async function authorizeStoreRequest(
     if (!approved) {
       return {
         allowed: false,
-        actorId: userData.user.id,
+        actorId,
         status: 403,
         role,
         accessMode: "DENIED",
@@ -206,7 +222,7 @@ export async function authorizeStoreRequest(
     return {
       allowed: true,
       status: 200,
-      actorId: userData.user.id,
+      actorId,
       role,
       accessMode: "STORE_NETWORK",
       ip,

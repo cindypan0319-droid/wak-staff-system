@@ -1,4 +1,5 @@
 import { supabase } from "./supabaseClient";
+import { sendQueuedAlerts } from "./rosterAlerts";
 
 export async function saveRosterShift(input: object, method: "POST" | "PATCH" = "POST") {
   const { data } = await supabase.auth.getSession();
@@ -18,5 +19,6 @@ export async function saveRosterShift(input: object, method: "POST" | "PATCH" = 
     result = await save(result.body.signature);
   }
   if (!result.response.ok) throw new Error(result.body.error ?? "The shift could not be saved.");
+  if (!result.body.unchanged && !result.body.duplicate) void sendQueuedAlerts();
   return result.body;
 }

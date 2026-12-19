@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/router";
 import { supabase } from "../../lib/supabaseClient";
+import { noticeId, noticeUrl, pendingRosterNotice } from "../../lib/rosterAlerts";
 
 const SINGLE_LOGIN_STORAGE_KEY = "wak_single_login_token";
 
@@ -38,7 +39,9 @@ export default function AuthCallback() {
           localStorage.removeItem(SINGLE_LOGIN_STORAGE_KEY);
         }
 
-        window.location.href = "/staff/home";
+        const pending = sessionStorage.getItem(pendingRosterNotice);
+        sessionStorage.removeItem(pendingRosterNotice);
+        window.location.href = noticeId(pending) ? noticeUrl(pending) : "/staff/home";
       } catch (err) {
         console.error("Callback error:", err);
 

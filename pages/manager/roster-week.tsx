@@ -9,6 +9,8 @@ import { availabilityConflicts, availabilityConflictKeys, availabilityRange, ava
   MAX_AVAILABILITY_RANGE_DAYS, storedAllDayDates, unavailableLabel, type AvailabilityConflict,
   type AvailabilityMode } from "../../lib/rosterAvailability";
 import { saveRosterShift } from "../../lib/saveRosterShift";
+import { RosterReceipts } from "../../components/RosterAlerts";
+import { sendQueuedAlerts } from "../../lib/rosterAlerts";
 import { loadManualWork, manualPay, manualReplacesRoster, type ManualWork } from "../../lib/manualWork";
 import styles from "../../components/RosterControls.module.css";
 import { effectiveRosterIntervals, isRosterDate, shiftsPresets, melbourneDate, melbourneTime, rosterBounds, rosterDateLabel, rosterShiftTimes,
@@ -697,6 +699,11 @@ export default function RosterWeek() {
   const [msg, setMsg] = useState("");
 
   const [isPublished, setIsPublished] = useState<boolean>(false);
+  const [noticeRevision,setNoticeRevision] = useState(0);
+  function rosterChanged() {
+    setNoticeRevision(previous => previous + 1);
+    void sendQueuedAlerts();
+  }
   const [pubLoading, setPubLoading] = useState<boolean>(false);
   const [copyLoading, setCopyLoading] = useState<boolean>(false);
   const [ratesLoading, setRatesLoading] = useState<boolean>(false);
@@ -1224,6 +1231,7 @@ export default function RosterWeek() {
       const result = await copyWeekShifts(prevWeek, weekStart);
 
       if (result.ok) {
+        rosterChanged();
         setMsg(
           `✅ Copied ${result.count} shift(s) from previous week.${
             (result.skippedInactive ?? 0) > 0
@@ -1272,6 +1280,7 @@ export default function RosterWeek() {
     }
 
     setMsg("✅ Published! Staff can now see this week.");
+    rosterChanged();
     await loadPublishedStatus();
   }
 
@@ -1912,6 +1921,7 @@ export default function RosterWeek() {
         staff_id: drawerOriginal.staff_id, shift_start: drawerOriginal.shift_start, shift_end: drawerOriginal.shift_end,
       }, staffId: target, date: drawerEditDate, start: drawerStartTime, end: drawerEndTime }, "PATCH");
       setMsg(body.unchanged ? "No changes were made." : "Shift updated.");
+      if (!body.unchanged) setNoticeRevision(n=>n+1);
       closeDrawer();
       await loadShiftCosts();
     } catch (err) { setMsg(err instanceof Error ? err.message : "Unable to update this shift."); }
@@ -1957,6 +1967,7 @@ export default function RosterWeek() {
     }
 
     setMsg("✅ Shift deleted.");
+    rosterChanged();
     closeDrawer();
     await loadShiftCosts();
   }
@@ -2659,12 +2670,12 @@ export default function RosterWeek() {
       {createAt && <CreateRosterShift date={createAt.date} initialStaff={createAt.staffId}
         staff={activeProfiles.map(p => ({ id: p.id, name: staffName(p.id) }))}
         unavailable={availabilityWarning}
-        onClose={() => setCreateAt(null)} onSaved={async message => { setMsg(message); await loadShiftCosts(); }} />}
+        onClose={() => setCreateAt(null)} onSaved={async message => { setNoticeRevision(n=>n+1); setMsg(message); await loadShiftCosts(); }} />}
       {coverAt && <CreateRosterShift date={melbourneDate(Date.parse(coverAt.shift_start))}
         staff={activeProfiles.filter(p => p.id !== coverAt.staff_id).map(p => ({ id: p.id, name: staffName(p.id) }))}
         cover={{ id: coverAt.id, staffName: staffName(coverAt.staff_id), start: fmtTime(coverAt.shift_start), end: fmtTime(coverAt.shift_end) }}
         unavailable={availabilityWarning}
-        onClose={() => setCoverAt(null)} onSaved={async message => { setMsg(message); await loadShiftCosts(); }} />}
+        onClose={() => setCoverAt(null)} onSaved={async message => { setNoticeRevision(n=>n+1); setMsg(message); await loadShiftCosts(); }} />}
       <div style={{ maxWidth: 1480, margin: "0 auto" }}>
         <header className={styles.panel}>
           <div className={styles.dayHead}>
@@ -2688,6 +2699,7 @@ export default function RosterWeek() {
             {badge(isPublished ? "PUBLISHED" : "DRAFT", isPublished ? "green" : "yellow")}
             {!isPublished && actionButton("Publish Week", publishWeek, { disabled: busy })}
           </div>
+          {isPublished && <RosterReceipts key={weekStart} week={weekStart} staffName={staffName} revision={noticeRevision}/>}
           <details style={{ marginTop: 10 }}>
             <summary>More</summary>
             <div className={styles.controls} style={{ marginTop: 8 }}>

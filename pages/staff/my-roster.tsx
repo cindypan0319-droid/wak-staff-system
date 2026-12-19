@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { supabase } from "../../lib/supabaseClient";
 import { readCurrentUser } from "../../lib/authGuard";
+import { alerts, noticeId, pendingRosterNotice } from "../../lib/rosterAlerts";
+import { melbourneDate, melbourneTime, rosterBounds, rosterWeekday, rosterWeekStart, shiftRosterDate } from "../../lib/rosterCalendar";
 
 type ShiftStatus = "SCHEDULED" | "WORKED" | "ABSENT" | "SICK" | "COVERED" | "CANCELLED";
 
@@ -56,11 +59,7 @@ function weekRangeText(weekStartISO: string) {
 }
 
 function fmtTime(iso: string) {
-  return new Date(iso).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+  return melbourneTime(Date.parse(iso));
 }
 
 function fmtHeaderDate(d: Date) {
@@ -68,8 +67,7 @@ function fmtHeaderDate(d: Date) {
 }
 
 function dayIndexFromISO(iso: string) {
-  const d = new Date(iso);
-  const dow = d.getDay();
+  const dow = rosterWeekday(melbourneDate(Date.parse(iso)));
   const map: Record<number, number> = { 4: 0, 5: 1, 6: 2, 0: 3, 1: 4, 2: 5, 3: 6 };
   return map[dow];
 }
@@ -81,15 +79,7 @@ function hoursBetween(startISO: string, endISO: string) {
 }
 
 function getThisWeekThuISO() {
-  const now = new Date();
-  const dow = now.getDay();
-  const diffToThu = (dow - 4 + 7) % 7;
-
-  const thisThu = new Date(now);
-  thisThu.setHours(0, 0, 0, 0);
-  thisThu.setDate(now.getDate() - diffToThu);
-
-  return toISODate(thisThu);
+  return rosterWeekStart(melbourneDate());
 }
 
 function isSameISODate(a: string, b: string) {
@@ -231,6 +221,8 @@ export default function MyRosterNextWeek() {
   const [authError, setAuthError] = useState("");
   const [isPublished, setIsPublished] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [receipt,setReceipt] = useState<{week:string;ids:string[]}>();
+  const request = useRef(0);
 
   function staffName(staffId: string | null | undefined) {
     if (!staffId) return "";
@@ -240,6 +232,8 @@ export default function MyRosterNextWeek() {
 
   async function ensureLogin() {
     setAuthError("");
+    const id = new URLSearchParams(window.location.search).get("notice");
+    if (noticeId(id)) sessionStorage.setItem(pendingRosterNotice,id);
     const userResult = await readCurrentUser();
     if (userResult.status === "read_error") {
       setAuthError("Could not verify your session. Please retry.");
@@ -249,7 +243,23 @@ export default function MyRosterNextWeek() {
       window.location.href = "/";
       return;
     }
+    if (noticeId(id)) {
+      try {
+        const result = await alerts<{week:string}>("action=open&id="+id);
+        setWeekStart(result.week);
+        sessionStorage.removeItem(pendingRosterNotice);
+      } catch (e) {
+        setAuthError(e instanceof Error ? e.message : "Could not open this notification.");
+        return;
+      }
+    }
     setUid(userResult.user.id);
+  }
+
+  function switchWeek(date: string) {
+    if (date === weekStart) return;
+    window.history.replaceState(window.history.state,"","/staff/my-roster");
+    setWeekStart(date);
   }
 
   async function loadProfiles() {
@@ -262,7 +272,7 @@ export default function MyRosterNextWeek() {
     }
   }
 
-  async function loadPublishedStatus() {
+  async function loadPublishedStatus(current: number) {
     const r = await supabase
       .from("roster_weeks")
       .select("published")
@@ -270,6 +280,7 @@ export default function MyRosterNextWeek() {
       .eq("week_start", weekStart)
       .maybeSingle();
 
+    if (request.current !== current) return false;
     if (r.error) {
       console.log(r.error);
       setIsPublished(false);
@@ -283,12 +294,18 @@ export default function MyRosterNextWeek() {
 
   async function loadMyShifts() {
     if (!uid) return;
-
+    const current = ++request.current;
+    setReceipt(undefined);
+    setRows([]);
     setLoading(true);
     setMsg("");
 
     try {
-      const pub = await loadPublishedStatus();
+      const [pub, snapshot] = await Promise.all([
+        loadPublishedStatus(current),
+        alerts<{ids:string[]}>("action=week&week="+weekStart).catch(()=>null),
+      ]);
+      if (request.current !== current) return;
 
       if (!pub) {
         setRows([]);
@@ -296,6 +313,7 @@ export default function MyRosterNextWeek() {
         return;
       }
 
+      const bounds = rosterBounds(weekStart,shiftRosterDate(weekStart,6));
       const r = await supabase
         .from("shifts")
         .select(
@@ -303,10 +321,11 @@ export default function MyRosterNextWeek() {
         )
         .eq("store_id", storeId)
         .eq("staff_id", uid)
-        .gte("shift_start", range.start.toISOString())
-        .lt("shift_start", range.end.toISOString())
+        .gte("shift_start", bounds.startISO)
+        .lt("shift_start", bounds.endISO)
         .order("shift_start", { ascending: true });
 
+      if (request.current !== current) return;
       if (r.error) {
         setMsg("❌ Cannot load your roster: " + r.error.message);
         setRows([]);
@@ -314,15 +333,30 @@ export default function MyRosterNextWeek() {
       }
 
       setRows((r.data ?? []) as ShiftRow[]);
+      if (snapshot?.ids.length) setReceipt({week:weekStart,ids:snapshot.ids});
     } finally {
-      setLoading(false);
+      if (request.current === current) setLoading(false);
     }
   }
+
+  useEffect(()=>{
+    if (!receipt || loading || !isPublished || receipt.week!==weekStart) return;
+    let sent=false;
+    function acknowledge() {
+      if (sent || document.visibilityState!=="visible" || !receipt) return;
+      sent=true;
+      void alerts({action:"read",...receipt}).catch(()=>{
+        if (receipt.week===weekStart) setMsg("Could not save your read receipt. Refresh to retry.");
+      });
+    }
+    const frame=requestAnimationFrame(acknowledge);
+    document.addEventListener("visibilitychange",acknowledge);
+    return ()=>{cancelAnimationFrame(frame);document.removeEventListener("visibilitychange",acknowledge);};
+  },[receipt,loading,isPublished,weekStart]);
 
   useEffect(() => {
     ensureLogin();
     loadProfiles();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -417,10 +451,11 @@ export default function MyRosterNextWeek() {
     );
   }
 
-  const todayISO = toISODate(new Date());
+  const todayISO = melbourneDate();
 
   if (authError) return <div style={{ padding: 20 }}>
-    {authError} <button type="button" onClick={() => { void ensureLogin(); }}>Retry</button>
+    {authError} <button type="button" onClick={() => { void ensureLogin(); }}>Retry</button>{" "}
+    <Link href="/staff/home" onClick={()=>sessionStorage.removeItem(pendingRosterNotice)}>Back Home</Link>
   </div>;
 
   return (
@@ -490,14 +525,14 @@ export default function MyRosterNextWeek() {
             </div>
 
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-              {actionButton("← Prev Week", () => setWeekStart((w) => addDaysISO(w, -7)), {
+              {actionButton("← Prev Week", () => switchWeek(addDaysISO(weekStart, -7)), {
                 disabled: loading,
               })}
-              {actionButton("This Week", () => setWeekStart(getThisWeekThuISO()), {
+              {actionButton("This Week", () => switchWeek(getThisWeekThuISO()), {
                 primary: true,
                 disabled: loading,
               })}
-              {actionButton("Next →", () => setWeekStart((w) => addDaysISO(w, 7)), {
+              {actionButton("Next →", () => switchWeek(addDaysISO(weekStart, 7)), {
                 disabled: loading,
               })}
             </div>
