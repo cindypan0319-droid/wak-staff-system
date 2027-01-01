@@ -419,7 +419,7 @@ export default function OwnerStaffSummaryPage() {
           .order("clock_in_at", { ascending: true }).order("id")
           .range(first, last)),
 
-        supabase.from("profiles").select("*").order("full_name", { ascending: true }),
+        supabase.from("profiles").select("id,full_name,role,is_active").order("full_name", { ascending: true }),
 
         supabase.from("staff_pay_rates").select("staff_id, weekday_rate, saturday_rate, sunday_rate, holiday_rate, updated_at")
           .eq("store_id", "MOOROOLBARK"),

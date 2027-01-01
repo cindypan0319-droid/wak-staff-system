@@ -1,5 +1,5 @@
 import type { NextApiRequest } from "next";
-import { createClient } from "@supabase/supabase-js";
+import { createClient, isAuthSessionMissingError } from "@supabase/supabase-js";
 import { isIP } from "node:net";
 
 export type StoreAccessRole = "STAFF" | "MANAGER" | "OWNER";
@@ -89,7 +89,7 @@ export async function isStoreNetworkIp(ip: string): Promise<boolean | null> {
 // Never use this check alone for a store-restricted operation.
 export async function authenticateWakUser(
   req: NextApiRequest,
-  { requireCurrentLogin = false } = {}
+  { requireCurrentLogin = false, sessionStatusProbe = false } = {}
 ): Promise<StoreAccessDenied | { allowed: true; actorId: string; role: StoreAccessRole; ip: string }> {
   const ip = getClientIp(req);
   const authHeader = req.headers.authorization || "";
@@ -109,12 +109,19 @@ export async function authenticateWakUser(
   try {
     const { data: userData, error: userError } = await serverSupabaseAdmin.auth.getUser(token);
     if (userError || !userData.user) {
+      // Only the periodic session-status probe distinguishes an outage from a
+      // confirmed invalid credential. Keep the existing behavior of every
+      // other caller: those operations still fail closed.
+      const unconfirmed = sessionStatusProbe && userError &&
+        !isAuthSessionMissingError(userError) &&
+        ![401, 403].includes(userError.status ?? 0) &&
+        !["bad_jwt", "session_not_found", "user_not_found"].includes(userError.code ?? "");
       return {
         allowed: false,
-        status: 401,
+        status: unconfirmed ? 503 : 401,
         role: null,
         accessMode: "DENIED",
-        reason: "AUTH_INVALID",
+        reason: unconfirmed ? "SERVER_ERROR" : "AUTH_INVALID",
         ip,
       };
     }

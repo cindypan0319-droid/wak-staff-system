@@ -2,13 +2,9 @@ import { useEffect, useRef } from "react";
 import { useRouter } from "next/router";
 import { isAuthSessionMissingError } from "@supabase/supabase-js";
 import { supabase } from "../lib/supabaseClient";
+import { requestSessionStatus, type SessionProbe } from "../lib/sessionGuard";
 
 type Role = "OWNER" | "MANAGER" | "STAFF" | "INACTIVE" | "ANON" | string;
-type SessionProfile = {
-  role?: Role | null;
-  is_active?: boolean | null;
-  single_login_token?: string | null;
-};
 
 const STAFF_TIMEOUT_MS = 15 * 60 * 1000;
 const MANAGER_TIMEOUT_MS = 30 * 60 * 1000;
@@ -17,6 +13,20 @@ const OWNER_TIMEOUT_MS = 45 * 60 * 1000;
 const PUBLIC_PATHS = ["/", "/auth/callback", "/admin-login"];
 const SINGLE_LOGIN_STORAGE_KEY = "wak_single_login_token";
 const SINGLE_LOGIN_CHECK_MS = 15000; // 每 15 秒检查一次
+
+// getSession supplies the bearer locally. The same-origin server validates
+// its identity and compares the device token; no browser profile read can
+// expose another user's token. Only confirmed missing sessions trigger logout.
+async function readSessionProbe(localToken: string | null): Promise<SessionProbe> {
+  try {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) return { state: isAuthSessionMissingError(error) ? "no-session" : "unavailable" };
+    if (!data.session?.access_token) return { state: "no-session" };
+    return requestSessionStatus(data.session.access_token, localToken);
+  } catch {
+    return { state: "unavailable" };
+  }
+}
 
 function getTimeoutByRole(role: Role) {
   if (role === "STAFF") return STAFF_TIMEOUT_MS;
@@ -99,47 +109,23 @@ export default function AutoLogout() {
         return;
       }
 
-      const { data: userData, error: userError } = await supabase.auth.getUser();
-      if (!isCurrent() || !enabledRef.current) return;
-      if (userError) {
-        if (isAuthSessionMissingError(userError)) {
-          handleConfirmedSignedOut();
-          return;
-        }
+      const result = await readSessionProbe(localToken);
+      if (!isCurrent() || !enabledRef.current ||
+          localStorage.getItem(SINGLE_LOGIN_STORAGE_KEY) !== localToken) return;
+
+      if (result.state === "unavailable") {
         console.warn("AUTOLOGOUT_POLL_READ_ERROR");
         return;
       }
-      const uid = userData.user?.id;
-
-      if (!uid) {
-        await doLogout("local");
+      if (result.state === "no-session") {
+        handleConfirmedSignedOut();
         return;
       }
-
-      const p = await supabase
-        .from("profiles")
-        .select("single_login_token, is_active")
-        .eq("id", uid)
-        .maybeSingle();
-
-      if (!isCurrent() || !enabledRef.current) return;
-      if (p.error) {
-        console.warn("AUTOLOGOUT_POLL_READ_ERROR");
-        return;
-      }
-
-      const profile = p.data as SessionProfile | null;
-      const serverToken = profile?.single_login_token;
-      const isActive = profile?.is_active;
-
-      if (isActive === false) {
+      if (result.state === "inactive") {
         await doLogout("global");
         return;
       }
-
-      if (!serverToken || serverToken !== localToken) {
-        await doLogout("local");
-      }
+      if (result.state !== "valid") await doLogout("local");
     } catch {
       console.warn("AUTOLOGOUT_POLL_READ_ERROR");
     }
@@ -173,68 +159,39 @@ export default function AutoLogout() {
         return;
       }
 
-      const { data: userData, error: userError } = await supabase.auth.getUser();
-      if (!isCurrent()) return;
-      if (userError) {
-        if (isAuthSessionMissingError(userError)) {
-          onValidated();
-          handleConfirmedSignedOut();
-          return;
-        }
-        console.warn("AUTOLOGOUT_ROLE_READ_ERROR");
-        onReadError();
-        return;
-      }
-      const uid = userData.user?.id;
-
-      if (!uid) {
-        onValidated();
-        enabledRef.current = false;
-        roleRef.current = "ANON";
-        clearLogoutTimer();
-        clearSingleLoginInterval();
-        return;
-      }
-
-      const p = await supabase
-        .from("profiles")
-        .select("role, is_active, single_login_token")
-        .eq("id", uid)
-        .maybeSingle();
-
-      if (!isCurrent()) return;
-      if (p.error) {
-        console.warn("AUTOLOGOUT_ROLE_READ_ERROR");
-        onReadError();
-        return;
-      }
-
-      onValidated();
-
-      const profile = p.data as SessionProfile | null;
-      const role = profile?.role;
-      const isActive = profile?.is_active;
-      const serverToken = profile?.single_login_token;
       const localToken = localStorage.getItem(SINGLE_LOGIN_STORAGE_KEY);
-
-      if (isActive === false) {
+      const result = await readSessionProbe(localToken);
+      if (!isCurrent()) return;
+      if (localStorage.getItem(SINGLE_LOGIN_STORAGE_KEY) !== localToken) {
+        onReadError();
+        return;
+      }
+      if (result.state === "unavailable") {
+        console.warn("AUTOLOGOUT_ROLE_READ_ERROR");
+        onReadError();
+        return;
+      }
+      onValidated();
+      if (result.state === "no-session") {
+        handleConfirmedSignedOut();
+        return;
+      }
+      if (result.state === "inactive") {
         await doLogout("global");
         return;
       }
-
-      if (!role) {
+      if (result.state === "no-profile") {
         enabledRef.current = false;
         roleRef.current = "ANON";
         clearLogoutTimer();
         clearSingleLoginInterval();
         return;
       }
-
-      // 单设备检查：本机 token 和数据库必须一致
-      if (!localToken || !serverToken || localToken !== serverToken) {
+      if (result.state !== "valid" || !localToken) {
         await doLogout("local");
         return;
       }
+      const role = result.role;
 
       const shouldStartLogoutTimer =
         !enabledRef.current || roleRef.current !== role || timerRef.current === null;
