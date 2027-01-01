@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "../../lib/supabaseClient";
+import { cashupRpc } from "../../lib/cashupClient";
 
 const DEFAULT_STORE_ID = "MOOROOLBARK";
 const DEFAULT_FLOAT_IF_NO_MORNING = 400;
@@ -641,7 +642,7 @@ export default function DailyEntryPage() {
     initialLoadDoneRef.current = false;
 
     try {
-      const snapshotResult = await supabase.rpc("get_daily_cashup_snapshot", {
+      const snapshotResult = await cashupRpc("get_daily_cashup_snapshot", {
         p_business_date: date,
         p_store_id: DEFAULT_STORE_ID,
       });
@@ -900,7 +901,7 @@ export default function DailyEntryPage() {
         return false;
       }
 
-      const res = await supabase.rpc("save_morning_cashup", {
+      const res = await cashupRpc("save_morning_cashup", {
         p_business_date: date,
         p_store_id: DEFAULT_STORE_ID,
         p_counts: countsToStoredJson(morningCounts),
@@ -1119,7 +1120,7 @@ export default function DailyEntryPage() {
       };
 
       const rpcName = hasNightRecord ? "correct_daily_close" : "submit_daily_close";
-      const result = await supabase.rpc(rpcName, {
+      const result = await cashupRpc(rpcName, {
         p_payload: payload,
       });
 
